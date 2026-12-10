@@ -1,12 +1,14 @@
+mod diagnostics;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use polybound_graph::{render_mermaid, run_check, CheckOptions, CheckReport};
+use polybound_graph::{render_mermaid, run_check, CheckOptions};
 use polybound_mcp::serve_stdio;
-use polybound_spec::{Baseline, PolyboundSpec, Severity};
+use polybound_spec::{builtin_presets, find_builtin_preset, Baseline, PolyboundSpec};
 use polybound_sync::apply_sync;
 use serde_json::json;
 
@@ -65,6 +67,12 @@ enum Commands {
     Mcp,
     /// Print a Mermaid flowchart of declared & discovered layer dependencies
     Map,
+    /// List or inspect built-in rule packs / presets usable via `extends:`
+    Presets {
+        /// Print the full YAML definition of a specific preset (e.g. `hexagonal` or `preset:agent-guardrails`)
+        #[arg(long)]
+        show: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -175,7 +183,7 @@ fn run() -> Result<ExitCode> {
                     })
                 }
                 OutputFormat::Human => {
-                    print_human_report(&report);
+                    diagnostics::print_human_report(&repo_root, &report);
                     Ok(if report.has_errors() {
                         ExitCode::from(1)
                     } else {
@@ -214,52 +222,37 @@ fn run() -> Result<ExitCode> {
             print!("{}", render_mermaid(&spec, &report));
             Ok(ExitCode::SUCCESS)
         }
-    }
-}
-
-fn print_human_report(report: &CheckReport) {
-    if report.violations.is_empty() {
-        let suppressed = if report.suppressed_by_baseline > 0 {
-            format!(", {} baselined", report.suppressed_by_baseline)
-        } else {
-            String::new()
-        };
-        println!(
-            "✓ polybound passed ({} files, {} edges checked{} in {}ms)",
-            report.files_scanned, report.edges_checked, suppressed, report.elapsed_ms
-        );
-        return;
-    }
-
-    for v in &report.violations {
-        let level = match v.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Off => "info",
-        };
-        let loc = match (v.line, v.column) {
-            (Some(l), Some(c)) => format!("{}:{l}:{c}", v.file),
-            (Some(l), None) => format!("{}:{l}", v.file),
-            _ => v.file.clone(),
-        };
-        eprintln!("{level}[{}]: {}", v.rule, v.message);
-        eprintln!("  --> {loc}");
-        if let Some(fix) = &v.remediation {
-            eprintln!("  help: {fix}");
+        Commands::Presets { show } => {
+            if let Some(name) = show {
+                let Some(preset) = find_builtin_preset(&name) else {
+                    let available: Vec<String> = builtin_presets()
+                        .iter()
+                        .map(|p| format!("preset:{}", p.name))
+                        .collect();
+                    bail!(
+                        "unknown preset '{name}' (available: {})",
+                        available.join(", ")
+                    );
+                };
+                print!("{}", preset.yaml);
+            } else {
+                println!("Available built-in presets (use via `extends: [\"preset:<name>\"]`):\n");
+                for preset in builtin_presets() {
+                    let spec = PolyboundSpec::from_yaml_str(preset.yaml)?;
+                    println!(
+                        "  preset:{:<18} [{}]  ({} layers, {} AST rules)",
+                        preset.name,
+                        preset.category,
+                        spec.elements.len(),
+                        spec.ast_rules.len()
+                    );
+                    println!("    {}\n", preset.description);
+                }
+                println!("Inspect a preset with: `polybound presets --show <name>`");
+            }
+            Ok(ExitCode::SUCCESS)
         }
-        if let Some(adr) = &v.adr {
-            eprintln!("  docs: {adr}");
-        }
-        eprintln!();
     }
-
-    eprintln!(
-        "✗ polybound found {} error(s), {} warning(s) across {} files ({}ms)",
-        report.error_count(),
-        report.warning_count(),
-        report.files_scanned,
-        report.elapsed_ms
-    );
 }
 
 fn git_changed_files(repo_root: &Path) -> Result<HashSet<String>> {

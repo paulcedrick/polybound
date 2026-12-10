@@ -1,0 +1,59 @@
+version: 1
+
+astRules:
+  - id: no-empty-catch
+    languages: [typescript, javascript]
+    severity: error
+    pattern: "try { $$$TRY } catch ($ERR) {}"
+    notPaths: ["**/tests/**", "**/*.test.*", "**/*.spec.*"]
+    message: "Do not swallow errors in an empty catch($ERR) block"
+    remediation: "Log, handle, or rethrow the caught error instead of silently ignoring it."
+
+  - id: no-eval-dynamic
+    languages: [typescript, javascript, python]
+    severity: error
+    pattern: "eval($$$ARGS)"
+    notPaths: ["**/tests/**", "**/*.test.*", "**/*.spec.*", "**/test_*.py"]
+    message: "Avoid dynamic eval() execution"
+    remediation: "Replace eval() with explicit parsing or a safe dispatch table."
+
+  - id: no-rust-unwrap
+    languages: [rust]
+    severity: error
+    pattern: "$EXPR.unwrap()"
+    notPaths: ["**/tests/**", "**/*_test.rs"]
+    message: "Avoid .unwrap() in production Rust code"
+    remediation: "Return Result/Option and propagate with `?`, or handle the error explicitly."
+
+  - id: no-rust-todo
+    languages: [rust]
+    severity: error
+    any:
+      - pattern: "todo!($$$ARGS)"
+      - pattern: "unimplemented!($$$ARGS)"
+    notPaths: ["**/tests/**", "**/*_test.rs"]
+    message: "Leftover todo!()/unimplemented!() panic macro in production code"
+    remediation: "Implement the missing branch or return an explicit error."
+
+  - id: no-rust-dbg
+    languages: [rust]
+    severity: warning
+    pattern: "dbg!($$$ARGS)"
+    notPaths: ["**/tests/**", "**/*_test.rs"]
+    message: "Remove leftover dbg!() macro before committing"
+    remediation: "Use structured logging or remove the debug expression."
+
+  - id: no-python-swallowed-except
+    languages: [python]
+    severity: error
+    kind: "except_clause"
+    has:
+      kind: "pass_statement"
+    notHas:
+      any:
+        - kind: "call"
+        - kind: "raise_statement"
+        - kind: "return_statement"
+    notPaths: ["**/tests/**", "**/test_*.py", "**/*_test.py"]
+    message: "Do not swallow Python exceptions with a bare `pass`"
+    remediation: "Log, handle, or re-raise the exception explicitly."

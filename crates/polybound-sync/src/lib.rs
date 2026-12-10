@@ -24,6 +24,16 @@ pub fn render_agents_markdown_block(spec: &PolyboundSpec) -> String {
         "Run `polybound check --changed --format agent` after edits (silent on pass).\n\n",
     );
 
+    if !spec.extends.is_empty() {
+        let joined = spec
+            .extends
+            .iter()
+            .map(|e| format!("`{e}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("Extends: {joined}\n\n"));
+    }
+
     if !spec.elements.is_empty() {
         out.push_str("### Layers & Allowed Dependencies\n\n");
         for elem in &spec.elements {

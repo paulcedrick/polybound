@@ -1,0 +1,49 @@
+version: 1
+languages: [typescript, javascript, python, go, rust]
+
+elements:
+  - type: domain
+    patterns: ["packages/domain/**", "services/*/domain/**", "src/domain/**"]
+    entryPoints: ["index.ts", "__init__.py", "mod.rs"]
+    description: "Pure business logic and domain models"
+  - type: application
+    patterns: ["packages/app/**", "services/*/usecases/**", "src/app/**"]
+    description: "Application use cases orchestrating domain logic"
+  - type: infra
+    patterns: ["packages/infra/**", "services/*/adapters/**", "src/infra/**"]
+    description: "Database, HTTP clients, and external adapters"
+  - type: ui
+    patterns: ["apps/web/src/**", "src/ui/**"]
+    description: "Presentation and user interface layer"
+
+allowMatrix:
+  domain: []
+  application: [domain]
+  infra: [domain, application]
+  ui: [application, domain]
+
+rules:
+  default: deny
+  allowTypeOnly: true
+  noCycles: error
+  encapsulateInternals: error
+
+remediation:
+  "domain->infra":
+    fix: "Define a Port interface in the domain layer and inject the adapter implementation from infra."
+  "domain->ui":
+    fix: "Domain models must never depend on UI components or presentation helpers."
+  "ui->infra":
+    fix: "Route UI calls through the application layer instead of importing infra adapters directly."
+
+astRules:
+  - id: no-console-log-in-core
+    languages: [typescript, javascript]
+    elements: [domain, application]
+    severity: error
+    pattern: "console.$METHOD($$$ARGS)"
+    where:
+      METHOD: "^(log|debug)$"
+    notPaths: ["**/tests/**", "**/*.test.*", "**/*.spec.*"]
+    message: "Do not use console.$METHOD() in core layers"
+    remediation: "Inject a structured logger interface instead."

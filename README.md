@@ -13,7 +13,9 @@
   - Circular dependency detection (`petgraph` Tarjan SCC)
   - Filesystem naming/layout rules (`PascalCase`, `camelCase`, `snake_case`, `kebab-case`, or custom regex)
   - Baseline ratcheting (`.polybound-baseline.json`) to quarantine legacy debt while blocking new violations
-- **Element-scoped inline AST rules**: Write structural rules using ergonomic code patterns with metavariables (`$EXPR.unwrap()`, `console.$METHOD($$$ARGS)`) **or** raw Tree-sitter S-expression queries — scoped to specific architectural layers, with `inside` / `notInside` / `where` filters, evaluated on the exact same parse tree.
+- **Element-scoped inline AST rules**: Write structural rules using ergonomic code patterns with metavariables (`$EXPR.unwrap()`, `console.$METHOD($$$ARGS)`) **or** raw Tree-sitter S-expression queries — scoped to specific architectural layers, with relational & boolean combinators (`has`, `notHas`, `all`, `any`, `not`, `inside`, `notInside`, `stopBy`, `kind`, `regex`, `where`, `notWhere`) and `$VAR` capture interpolation, evaluated in a single pass on the exact same parse tree.
+- **Built-in rule packs & `extends`**: Start in 5 lines of YAML with `extends: ["preset:hexagonal", "preset:agent-guardrails"]` (plus `preset:layered` and relative local YAML inheritance), and customize or disable individual preset rules by `id`.
+- **Compiler-grade source-frame diagnostics (`miette`)**: `--format human` underlines exact offending spans with surrounding source context, remediation guidance, and ADR links (clamping tall multi-line AST matches to their opening signature).
 - **Built for AI coding agents**:
   - `--format agent`: **Silent on pass** (0 tokens wasted, exit `0`); structured remediation JSON with ADR links and exit code `2` on failure for blocking `PostToolUse` / `Stop` hooks.
   - `polybound sync`: Auto-syncs a live architecture summary into `AGENTS.md`, Claude Code hooks (`.claude/settings.json`), and Cursor rules (`.cursor/rules/polybound.mdc`).
@@ -28,7 +30,11 @@ cargo install --path crates/polybound-cli
 # Scaffold a polybound.yaml in your repository
 polybound init
 
-# Run all boundary, cycle, layout, and AST rules
+# Inspect built-in rule packs / presets
+polybound presets
+polybound presets --show agent-guardrails
+
+# Run all boundary, cycle, layout, and AST rules (with miette source frames)
 polybound check
 
 # Run in agent hook mode (silent on pass, remediation JSON + exit 2 on failure)
@@ -44,7 +50,24 @@ polybound mcp
 polybound map
 ```
 
-## Example `polybound.yaml`
+## 5-Line Setup with Built-In Presets
+
+```yaml
+version: 1
+extends: ["preset:hexagonal", "preset:agent-guardrails"]
+
+astRules:
+  - id: no-rust-unwrap
+    severity: off # override or disable any preset rule by id
+```
+
+Built-in presets ship embedded in the binary:
+
+- **`preset:hexagonal`** *(topology)*: `domain`, `application`, `infra`, `ui` layers, strict `allowMatrix`, cycle & entrypoint encapsulation rules, port-inversion hints, and core `console.log`/`debug` guard.
+- **`preset:layered`** *(topology)*: `presentation` → `service` → `data` → `shared` 4-layer matrix with cycle detection.
+- **`preset:agent-guardrails`** *(guardrails, layer-agnostic)*: catches common AI-agent bugs across TS/JS, Python, and Rust — empty `catch` blocks, swallowed Python `except: pass`, dynamic `eval()`, `.unwrap()`, `todo!()`/`unimplemented!()`, and leftover `dbg!()`.
+
+## Relational Combinators & Full `polybound.yaml` Example
 
 ```yaml
 version: 1
@@ -89,8 +112,24 @@ astRules:
     pattern: "console.$METHOD($$$ARGS)"
     where:
       METHOD: "^(log|debug)$"
-    message: "Do not use console.log/debug in core layers"
+    message: "Do not use console.$METHOD() in core layers"
     remediation: "Inject the structured Logger interface instead."
+
+  - id: api-handlers-require-auth
+    languages: [typescript]
+    elements: [ui]
+    paths: ["**/api/**"]
+    severity: error
+    pattern: "export async function $NAME($$$PARAMS) { $$$BODY }"
+    where:
+      NAME: "^(GET|POST|PUT|DELETE|PATCH)$"
+    notHas:
+      stopBy: function_declaration
+      any:
+        - pattern: "requireAuth($$$)"
+        - pattern: "getServerSession($$$)"
+    message: "Exported API handler '$NAME' is missing an auth check"
+    remediation: "Call requireAuth(req) or getServerSession() inside $NAME."
 
   - id: no-unwrap-in-core
     languages: [rust]
@@ -112,12 +151,12 @@ sync:
 
 ```text
 crates/
-├── polybound-spec     # YAML config schema, glob classifier, baseline & violation types
-├── polybound-extract  # Tree-sitter import extractor, manifest resolvers, inline AST rule engine
+├── polybound-spec     # YAML config schema, presets/extends resolver, glob classifier, baseline & violation types
+├── polybound-extract  # Tree-sitter import extractor, manifest resolvers, single-pass relational AST engine
 ├── polybound-graph    # Parallel walker, petgraph matrix/encapsulation/cycle/layout evaluator
 ├── polybound-sync     # AGENTS.md + Claude Code & Cursor hook/rule generator
 ├── polybound-mcp      # Zero-overhead JSON-RPC 2.0 stdio MCP server
-└── polybound-cli      # CLI entrypoint (`check`, `sync`, `mcp`, `init`, `map`)
+└── polybound-cli      # CLI entrypoint (`check`, `sync`, `mcp`, `init`, `map`, `presets`) + miette diagnostics
 ```
 
 ## License

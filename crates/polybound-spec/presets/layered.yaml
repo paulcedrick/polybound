@@ -1,0 +1,34 @@
+version: 1
+languages: [typescript, javascript, python, go, rust]
+
+elements:
+  - type: shared
+    patterns: ["packages/shared/**", "src/shared/**", "pkg/shared/**"]
+    description: "Shared utilities, primitives, and cross-cutting types"
+  - type: data
+    patterns: ["packages/data/**", "src/data/**", "src/repositories/**"]
+    description: "Persistence, repositories, and external data access"
+  - type: service
+    patterns: ["packages/service/**", "src/services/**"]
+    description: "Business workflows and orchestration services"
+  - type: presentation
+    patterns: ["apps/**", "src/api/**", "src/controllers/**", "src/ui/**"]
+    description: "HTTP handlers, controllers, and UI views"
+
+allowMatrix:
+  shared: []
+  data: [shared]
+  service: [data, shared]
+  presentation: [service, shared]
+
+rules:
+  default: deny
+  allowTypeOnly: true
+  noCycles: error
+  encapsulateInternals: off
+
+remediation:
+  "presentation->data":
+    fix: "Call a service layer method instead of querying repositories directly from presentation."
+  "data->service":
+    fix: "Data layer must not depend upward on service orchestration."
