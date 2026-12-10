@@ -27,7 +27,15 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+      - name: Configure npm auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > ~/.npmrc
+          else
+            echo "NPM_TOKEN is unset; relying on npm OIDC Trusted Publishing."
+          fi
       - name: Download and verify the release binaries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,7 +48,6 @@ jobs:
           packaging/npm/smoke-test.sh npm-dist
       - name: Publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DIST_TAG: ${{ contains(github.ref_name, '-') && 'next' || 'latest' }}
         run: |
           # publish-order.txt lists the platform packages before `polybound`, which needs them.

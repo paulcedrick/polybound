@@ -182,6 +182,30 @@ jobs:
           git commit -m "polybound ${GITHUB_REF_NAME#v}"
           git push
 
+  action-tag:
+    name: Update floating major Action tag
+    # Only move vN (e.g. v0 -> v0.1.0) on stable semver releases.
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Advance major tag
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping floating tag update for $GITHUB_REF_NAME"
+            exit 0
+          fi
+          major="v${BASH_REMATCH[1]}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "$major" "${GITHUB_REF_NAME}^{commit}" -m "Release $GITHUB_REF_NAME"
+          git push origin "refs/tags/$major" --force
+
   publish:
     name: Start npm and PyPI publishing
     if: github.ref_type == 'tag'

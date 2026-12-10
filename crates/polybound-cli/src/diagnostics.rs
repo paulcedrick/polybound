@@ -208,21 +208,24 @@ pub fn format_violation(v: &Violation, source_text: Option<Arc<String>>, color: 
     out
 }
 
-pub fn print_human_report(repo_root: &Path, report: &CheckReport) {
+pub fn render_human_report(repo_root: &Path, report: &CheckReport, color: bool) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
     if report.violations.is_empty() {
         let suppressed = if report.suppressed_by_baseline > 0 {
             format!(", {} baselined", report.suppressed_by_baseline)
         } else {
             String::new()
         };
-        println!(
+        let _ = writeln!(
+            out,
             "✓ polybound passed ({} files, {} edges checked{} in {}ms)",
             report.files_scanned, report.edges_checked, suppressed, report.elapsed_ms
         );
-        return;
+        return out;
     }
 
-    let color = should_use_color();
     let mut source_cache: HashMap<String, Option<Arc<String>>> = HashMap::new();
 
     for v in &report.violations {
@@ -231,17 +234,27 @@ pub fn print_human_report(repo_root: &Path, report: &CheckReport) {
         } else {
             None
         };
-        let rendered = format_violation(v, src, color);
-        eprint!("{rendered}");
+        out.push_str(&format_violation(v, src, color));
     }
 
-    eprintln!(
+    let _ = writeln!(
+        out,
         "✗ polybound found {} error(s), {} warning(s) across {} files ({}ms)",
         report.error_count(),
         report.warning_count(),
         report.files_scanned,
         report.elapsed_ms
     );
+    out
+}
+
+pub fn print_human_report(repo_root: &Path, report: &CheckReport) {
+    let rendered = render_human_report(repo_root, report, should_use_color());
+    if report.violations.is_empty() {
+        print!("{rendered}");
+    } else {
+        eprint!("{rendered}");
+    }
 }
 
 #[cfg(test)]
