@@ -1,0 +1,20 @@
+[package]
+name = "polybound-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Parallel dependency graph, boundary, encapsulation, cycle, and layout engine for polybound"
+
+[dependencies]
+anyhow.workspace = true
+ignore.workspace = true
+petgraph.workspace = true
+polybound-extract.workspace = true
+polybound-spec.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

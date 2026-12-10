@@ -1,0 +1,60 @@
+# polybound dogfoods its own architectural boundaries!
+version: 1
+languages: [rust]
+
+elements:
+  - type: spec
+    patterns: ["crates/polybound-spec/src/**"]
+    entryPoints: ["lib.rs"]
+  - type: extract
+    patterns: ["crates/polybound-extract/src/**"]
+    entryPoints: ["lib.rs"]
+  - type: graph
+    patterns: ["crates/polybound-graph/src/**"]
+    entryPoints: ["lib.rs"]
+  - type: sync
+    patterns: ["crates/polybound-sync/src/**"]
+    entryPoints: ["lib.rs"]
+  - type: mcp
+    patterns: ["crates/polybound-mcp/src/**"]
+    entryPoints: ["lib.rs"]
+  - type: cli
+    patterns: ["crates/polybound-cli/src/**"]
+    entryPoints: ["main.rs", "lib.rs"]
+
+allowMatrix:
+  spec: []
+  extract: [spec]
+  graph: [spec, extract]
+  sync: [spec]
+  mcp: [spec, extract, graph]
+  cli: [spec, extract, graph, sync, mcp]
+
+rules:
+  default: deny
+  noCycles: error
+  encapsulateInternals: off
+  layout:
+    "crates/*/src/**": snake_case
+
+remediation:
+  "spec->extract":
+    fix: "polybound-spec is the leaf schema crate and must not depend on polybound-extract."
+  "spec->graph":
+    fix: "polybound-spec must remain dependency-free from graph analysis."
+  "extract->graph":
+    fix: "polybound-extract should stay focused on single-file parsing and AST rules; cross-file logic belongs in polybound-graph."
+
+astRules:
+  - id: no-println-in-mcp
+    languages: [rust]
+    elements: [mcp]
+    severity: error
+    pattern: "println!($$$ARGS)"
+    notPaths: ["**/tests/**"]
+    message: "Never call println! inside polybound-mcp — stdout is reserved for MCP JSON-RPC frames"
+    remediation: "Write diagnostics to stderr with eprintln! or return structured JSON-RPC errors."
+
+sync:
+  agentsMd: "./AGENTS.md"
+  hooks: [claude-code, cursor]

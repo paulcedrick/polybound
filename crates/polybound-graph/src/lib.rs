@@ -1,0 +1,734 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::Result;
+use ignore::WalkBuilder;
+use petgraph::algo::tarjan_scc;
+use petgraph::graph::{DiGraph, NodeIndex};
+use polybound_extract::{analyze_file, CompiledAstEngine, FileAnalysis, WorkspaceManifest};
+use polybound_spec::{
+    classifier::normalize_rel_path, Baseline, ElementClassifier, Language, PolyboundSpec, Severity,
+    Violation, ViolationKind,
+};
+use rayon::prelude::*;
+use serde::Serialize;
+
+#[derive(Debug, Default, Clone)]
+pub struct CheckOptions {
+    /// If set, only report violations belonging to these relative file paths
+    /// (cycles touching these files are also included).
+    pub only_files: Option<HashSet<String>>,
+    /// Apply baseline suppression if configured / present.
+    pub apply_baseline: bool,
+    /// Optional explicit baseline file path override.
+    pub baseline_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckReport {
+    pub files_scanned: usize,
+    pub edges_checked: usize,
+    pub suppressed_by_baseline: usize,
+    pub elapsed_ms: u128,
+    pub violations: Vec<Violation>,
+    pub element_edges: Vec<(String, String)>,
+}
+
+impl CheckReport {
+    pub fn error_count(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|v| matches!(v.severity, Severity::Error))
+            .count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|v| matches!(v.severity, Severity::Warning))
+            .count()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.error_count() > 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementVerdict {
+    pub path: String,
+    pub element: Option<String>,
+    pub allowed_targets: Vec<String>,
+    pub verdict: String,
+    pub violations: Vec<Violation>,
+}
+
+struct DiscoveredFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    lang: Language,
+    element: Option<String>,
+}
+
+struct ParsedFile {
+    rel_path: String,
+    lang: Language,
+    element: Option<String>,
+    analysis: FileAnalysis,
+}
+
+pub fn discover_source_files(
+    repo_root: &Path,
+    spec: &PolyboundSpec,
+    classifier: &ElementClassifier,
+) -> Vec<(String, PathBuf, Language)> {
+    let mut files = Vec::new();
+    let mut builder = WalkBuilder::new(repo_root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build"
+            )
+        });
+
+    for entry in builder.build().flatten() {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs = entry.into_path();
+        let Ok(rel) = abs.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel_str = normalize_rel_path(rel);
+        if classifier.is_ignored(&rel_str) {
+            continue;
+        }
+        if let Some(lang) = Language::from_path(&abs) {
+            if spec.languages.contains(&lang) {
+                files.push((rel_str, abs, lang));
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+pub fn run_check(
+    repo_root: &Path,
+    spec: &PolyboundSpec,
+    opts: &CheckOptions,
+) -> Result<CheckReport> {
+    let started = Instant::now();
+    let classifier = ElementClassifier::compile(spec)?;
+    let ast_engine = CompiledAstEngine::compile(spec)?;
+
+    let raw_files = discover_source_files(repo_root, spec, &classifier);
+    let indexed_set: HashSet<String> = raw_files.iter().map(|(r, _, _)| r.clone()).collect();
+    let manifest = WorkspaceManifest::discover(repo_root, indexed_set);
+
+    let discovered: Vec<DiscoveredFile> = raw_files
+        .into_iter()
+        .map(|(rel_path, abs_path, lang)| {
+            let element = classifier.classify(&rel_path).map(ToString::to_string);
+            DiscoveredFile {
+                rel_path,
+                abs_path,
+                lang,
+                element,
+            }
+        })
+        .collect();
+
+    let files_scanned = discovered.len();
+
+    // Parallel parse + import extraction + inline AST evaluation
+    let parsed: Vec<ParsedFile> = discovered
+        .par_iter()
+        .filter_map(|df| {
+            let source = std::fs::read_to_string(&df.abs_path).ok()?;
+            let analysis = analyze_file(
+                &df.rel_path,
+                df.lang,
+                df.element.as_deref(),
+                &source,
+                &ast_engine,
+            )
+            .ok()?;
+            Some(ParsedFile {
+                rel_path: df.rel_path.clone(),
+                lang: df.lang,
+                element: df.element.clone(),
+                analysis,
+            })
+        })
+        .collect();
+
+    let mut violations: Vec<Violation> = Vec::new();
+    let mut element_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut edges_checked = 0usize;
+
+    // Build petgraph file graph for cycle detection
+    let mut graph: DiGraph<String, ()> = DiGraph::new();
+    let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
+    for pf in &parsed {
+        let idx = graph.add_node(pf.rel_path.clone());
+        node_map.insert(pf.rel_path.clone(), idx);
+    }
+
+    for pf in &parsed {
+        // 1. Filesystem layout & naming check
+        if let Some(layout_err) = classifier.check_layout(&pf.rel_path) {
+            violations.push(Violation {
+                rule: "layout/naming".to_string(),
+                kind: ViolationKind::InvalidLayout,
+                severity: Severity::Error,
+                file: pf.rel_path.clone(),
+                line: None,
+                column: None,
+                from_element: pf.element.clone(),
+                to_element: None,
+                import_specifier: None,
+                target_file: None,
+                message: format!(
+                    "file '{}' violates layout rule '{}' (expected {})",
+                    pf.rel_path, layout_err.pattern, layout_err.expected
+                ),
+                remediation: Some(format!(
+                    "Rename the file to match {} or move it to the appropriate architectural layer.",
+                    layout_err.expected
+                )),
+                adr: None,
+            });
+        }
+
+        // 2. Inline AST rule violations
+        violations.extend(pf.analysis.ast_violations.clone());
+
+        // 3. Import boundary & encapsulation checks
+        let from_idx = node_map.get(&pf.rel_path).copied();
+        for imp in &pf.analysis.imports {
+            let Some(target_rel) = manifest.resolve(pf.lang, &pf.rel_path, &imp.specifier) else {
+                continue;
+            };
+            if target_rel == pf.rel_path {
+                continue;
+            }
+            edges_checked += 1;
+
+            if let (Some(u), Some(&v)) = (from_idx, node_map.get(&target_rel)) {
+                if !graph.contains_edge(u, v) {
+                    graph.add_edge(u, v, ());
+                }
+            }
+
+            let target_elem = classifier.classify(&target_rel);
+            let Some(from_elem) = pf.element.as_deref() else {
+                continue;
+            };
+            let Some(to_elem) = target_elem else {
+                continue;
+            };
+
+            if from_elem != to_elem {
+                element_edges_set.insert((from_elem.to_string(), to_elem.to_string()));
+            }
+
+            // Type-only carve-out (TS `import type`)
+            if imp.is_type_only && spec.rules.allow_type_only {
+                continue;
+            }
+
+            // 3a. allowMatrix check
+            if !spec.is_edge_allowed(from_elem, to_elem) {
+                let hint = spec.remediation_for_edge(from_elem, to_elem);
+                let allowed_list = spec
+                    .allow_matrix
+                    .get(from_elem)
+                    .map(|v| {
+                        if v.is_empty() {
+                            "none".to_string()
+                        } else {
+                            v.join(", ")
+                        }
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+
+                violations.push(Violation {
+                    rule: "boundaries/allow-matrix".to_string(),
+                    kind: ViolationKind::DisallowedDependency,
+                    severity: Severity::Error,
+                    file: pf.rel_path.clone(),
+                    line: Some(imp.line),
+                    column: Some(imp.column),
+                    from_element: Some(from_elem.to_string()),
+                    to_element: Some(to_elem.to_string()),
+                    import_specifier: Some(imp.specifier.clone()),
+                    target_file: Some(target_rel.clone()),
+                    message: format!(
+                        "element '{from_elem}' is not allowed to import from '{to_elem}' ('{}')",
+                        imp.specifier
+                    ),
+                    remediation: Some(hint.map(|h| h.fix.clone()).unwrap_or_else(|| {
+                        format!(
+                            "Remove this dependency or invert it through an allowed layer. '{from_elem}' may only import: [{allowed_list}]."
+                        )
+                    })),
+                    adr: hint.and_then(|h| h.adr.clone()),
+                });
+                continue;
+            }
+
+            // 3b. Public entrypoint encapsulation check (across distinct elements)
+            if spec.rules.encapsulate_internals.is_enabled() && from_elem != to_elem {
+                if let Some(entry_points) = classifier.entry_points_for(to_elem) {
+                    if !entry_points.is_empty() {
+                        let target_name = Path::new(&target_rel)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if !entry_points.iter().any(|ep| ep == target_name) {
+                            violations.push(Violation {
+                                rule: "boundaries/encapsulate-internals".to_string(),
+                                kind: ViolationKind::DeepInternalImport,
+                                severity: spec.rules.encapsulate_internals,
+                                file: pf.rel_path.clone(),
+                                line: Some(imp.line),
+                                column: Some(imp.column),
+                                from_element: Some(from_elem.to_string()),
+                                to_element: Some(to_elem.to_string()),
+                                import_specifier: Some(imp.specifier.clone()),
+                                target_file: Some(target_rel.clone()),
+                                message: format!(
+                                    "deep internal import into '{to_elem}' ('{}' -> '{target_rel}') bypasses public entrypoints",
+                                    imp.specifier
+                                ),
+                                remediation: Some(format!(
+                                    "Import only from one of '{to_elem}' public entrypoints: [{}]. Re-export the symbol there if it should be public.",
+                                    entry_points.join(", ")
+                                )),
+                                adr: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Circular dependency detection (Tarjan SCC)
+    if spec.rules.no_cycles.is_enabled() {
+        let mut sccs = tarjan_scc(&graph);
+        for scc in &mut sccs {
+            if scc.len() > 1 {
+                let mut cycle_files: Vec<String> =
+                    scc.iter().map(|&idx| graph[idx].clone()).collect();
+                cycle_files.sort();
+                let anchor = cycle_files[0].clone();
+                let mut display_chain = cycle_files.clone();
+                display_chain.push(anchor.clone());
+                violations.push(Violation {
+                    rule: "boundaries/no-cycles".to_string(),
+                    kind: ViolationKind::CircularDependency,
+                    severity: spec.rules.no_cycles,
+                    file: anchor,
+                    line: None,
+                    column: None,
+                    from_element: classifier.classify(&cycle_files[0]).map(ToString::to_string),
+                    to_element: None,
+                    import_specifier: None,
+                    target_file: Some(cycle_files.join(" -> ")),
+                    message: format!("circular dependency detected: {}", display_chain.join(" -> ")),
+                    remediation: Some(
+                        "Break the cycle by extracting shared types/interfaces into a lower-level module or decoupling via events."
+                            .to_string(),
+                    ),
+                    adr: None,
+                });
+            }
+        }
+    }
+
+    // Optional changed-file scope filter (for fast PostToolUse hooks)
+    if let Some(only) = &opts.only_files {
+        violations.retain(|v| {
+            if only.contains(&v.file) {
+                return true;
+            }
+            if matches!(v.kind, ViolationKind::CircularDependency) {
+                if let Some(chain) = &v.target_file {
+                    return chain.split(" -> ").any(|f| only.contains(f));
+                }
+            }
+            false
+        });
+    }
+
+    // Optional baseline ratcheting
+    let mut suppressed_by_baseline = 0usize;
+    if opts.apply_baseline {
+        let baseline_file = opts
+            .baseline_path
+            .clone()
+            .or_else(|| spec.baseline.as_ref().map(|p| repo_root.join(p)))
+            .unwrap_or_else(|| repo_root.join(".polybound-baseline.json"));
+        if baseline_file.exists() {
+            let baseline = Baseline::load(&baseline_file)?;
+            let before = violations.len();
+            violations.retain(|v| !baseline.contains(v));
+            suppressed_by_baseline = before - violations.len();
+        }
+    }
+
+    // Deterministic sorting for clean diffs & stable CI logs
+    violations.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule.cmp(&b.rule))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    Ok(CheckReport {
+        files_scanned,
+        edges_checked,
+        suppressed_by_baseline,
+        elapsed_ms: started.elapsed().as_millis(),
+        violations,
+        element_edges: element_edges_set.into_iter().collect(),
+    })
+}
+
+/// Virtual pre-flight evaluation used by MCP `check_file_placement` before an agent creates a file.
+pub fn evaluate_virtual_placement(
+    repo_root: &Path,
+    spec: &PolyboundSpec,
+    planned_path: &str,
+    planned_imports: &[String],
+) -> Result<PlacementVerdict> {
+    let classifier = ElementClassifier::compile(spec)?;
+    let rel_path = planned_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let element = classifier.classify(&rel_path).map(ToString::to_string);
+    let allowed_targets = element
+        .as_deref()
+        .and_then(|e| spec.allow_matrix.get(e))
+        .cloned()
+        .unwrap_or_default();
+
+    let mut violations = Vec::new();
+
+    if let Some(layout_err) = classifier.check_layout(&rel_path) {
+        violations.push(Violation {
+            rule: "layout/naming".to_string(),
+            kind: ViolationKind::InvalidLayout,
+            severity: Severity::Error,
+            file: rel_path.clone(),
+            line: None,
+            column: None,
+            from_element: element.clone(),
+            to_element: None,
+            import_specifier: None,
+            target_file: None,
+            message: format!(
+                "planned path '{}' violates layout rule '{}' (expected {})",
+                rel_path, layout_err.pattern, layout_err.expected
+            ),
+            remediation: Some(format!(
+                "Use {} naming or place the file in a matching layer directory.",
+                layout_err.expected
+            )),
+            adr: None,
+        });
+    }
+
+    if !planned_imports.is_empty() {
+        let raw_files = discover_source_files(repo_root, spec, &classifier);
+        let mut indexed: HashSet<String> = raw_files.into_iter().map(|(r, _, _)| r).collect();
+        indexed.insert(rel_path.clone());
+        let manifest = WorkspaceManifest::discover(repo_root, indexed);
+        let lang = Language::from_path(Path::new(&rel_path)).unwrap_or(Language::TypeScript);
+
+        for imp in planned_imports {
+            let Some(target_rel) = manifest.resolve(lang, &rel_path, imp) else {
+                continue;
+            };
+            if let (Some(from_e), Some(to_e)) =
+                (element.as_deref(), classifier.classify(&target_rel))
+            {
+                if !spec.is_edge_allowed(from_e, to_e) {
+                    let hint = spec.remediation_for_edge(from_e, to_e);
+                    violations.push(Violation {
+                        rule: "boundaries/allow-matrix".to_string(),
+                        kind: ViolationKind::DisallowedDependency,
+                        severity: Severity::Error,
+                        file: rel_path.clone(),
+                        line: None,
+                        column: None,
+                        from_element: Some(from_e.to_string()),
+                        to_element: Some(to_e.to_string()),
+                        import_specifier: Some(imp.clone()),
+                        target_file: Some(target_rel.clone()),
+                        message: format!(
+                            "element '{from_e}' cannot import from '{to_e}' ('{imp}')"
+                        ),
+                        remediation: Some(hint.map(|h| h.fix.clone()).unwrap_or_else(|| {
+                            format!(
+                                "'{from_e}' may only import: [{}].",
+                                allowed_targets.join(", ")
+                            )
+                        })),
+                        adr: hint.and_then(|h| h.adr.clone()),
+                    });
+                } else if spec.rules.encapsulate_internals.is_enabled() && from_e != to_e {
+                    if let Some(eps) = classifier.entry_points_for(to_e) {
+                        if !eps.is_empty() {
+                            let target_name = Path::new(&target_rel)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("");
+                            if !eps.iter().any(|ep| ep == target_name) {
+                                violations.push(Violation {
+                                    rule: "boundaries/encapsulate-internals".to_string(),
+                                    kind: ViolationKind::DeepInternalImport,
+                                    severity: spec.rules.encapsulate_internals,
+                                    file: rel_path.clone(),
+                                    line: None,
+                                    column: None,
+                                    from_element: Some(from_e.to_string()),
+                                    to_element: Some(to_e.to_string()),
+                                    import_specifier: Some(imp.clone()),
+                                    target_file: Some(target_rel.clone()),
+                                    message: format!(
+                                        "planned import '{imp}' bypasses '{to_e}' public entrypoints [{}]",
+                                        eps.join(", ")
+                                    ),
+                                    remediation: Some(format!(
+                                        "Import via one of: [{}].",
+                                        eps.join(", ")
+                                    )),
+                                    adr: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let verdict = if violations.is_empty() {
+        "ALLOW"
+    } else {
+        "DENY"
+    }
+    .to_string();
+
+    Ok(PlacementVerdict {
+        path: rel_path,
+        element,
+        allowed_targets,
+        verdict,
+        violations,
+    })
+}
+
+/// Renders a Mermaid flowchart showing declared architectural elements and discovered edges.
+pub fn render_mermaid(spec: &PolyboundSpec, report: &CheckReport) -> String {
+    let mut out = String::from("flowchart LR\n");
+    let mut declared_edges: BTreeMap<(String, String), bool> = BTreeMap::new();
+
+    for elem in &spec.elements {
+        out.push_str(&format!("  {}[\"{}\"]\n", elem.type_name, elem.type_name));
+    }
+    for (from, targets) in &spec.allow_matrix {
+        for to in targets {
+            if to != "*" {
+                declared_edges.insert((from.clone(), to.clone()), true);
+            }
+        }
+    }
+    for (from, to) in &report.element_edges {
+        let allowed = spec.is_edge_allowed(from, to);
+        declared_edges.insert((from.clone(), to.clone()), allowed);
+    }
+
+    for ((from, to), allowed) in declared_edges {
+        if allowed {
+            out.push_str(&format!("  {from} --> {to}\n"));
+        } else {
+            out.push_str(&format!("  {from} -. forbidden .-> {to}\n"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn enforces_polyglot_boundaries_cycles_encapsulation_layout_and_ast() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // Write manifests for TS, Go, Rust
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@acme/*": ["packages/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("go.mod"),
+            "module github.com/acme/mono\n\ngo 1.22\n",
+        )
+        .unwrap();
+
+        // 1. TypeScript: domain -> infra violation + AST console.log violation + layout violation
+        fs::create_dir_all(root.join("packages/domain")).unwrap();
+        fs::create_dir_all(root.join("packages/infra")).unwrap();
+        fs::create_dir_all(root.join("apps/web/src/components")).unwrap();
+        fs::write(root.join("packages/infra/db.ts"), "export const db = {};").unwrap();
+        fs::write(
+            root.join("packages/domain/order.ts"),
+            "import { db } from '@acme/infra/db';\nconsole.log(db);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("apps/web/src/components/bad_name.tsx"),
+            "export const X = () => null;",
+        )
+        .unwrap();
+
+        // 2. Python: deep internal import violating encapsulation
+        fs::create_dir_all(root.join("services/auth/_internal")).unwrap();
+        fs::create_dir_all(root.join("services/billing/usecases")).unwrap();
+        fs::write(root.join("services/auth/__init__.py"), "def ok(): pass\n").unwrap();
+        fs::write(
+            root.join("services/auth/_internal/secret.py"),
+            "def raw(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("services/billing/usecases/charge.py"),
+            "from services.auth._internal.secret import raw\n",
+        )
+        .unwrap();
+
+        // 3. Go: circular dependency between orders and payments
+        fs::create_dir_all(root.join("services/orders")).unwrap();
+        fs::create_dir_all(root.join("services/payments")).unwrap();
+        fs::write(
+            root.join("services/orders/orders.go"),
+            "package orders\nimport _ \"github.com/acme/mono/services/payments\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("services/payments/payments.go"),
+            "package payments\nimport _ \"github.com/acme/mono/services/orders\"\n",
+        )
+        .unwrap();
+
+        // 4. Rust: inline AST rule catching .unwrap() in domain
+        fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"acme-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core/src/lib.rs"),
+            "pub fn run(v: Option<i32>) -> i32 { v.unwrap() }\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+version: 1
+languages: [typescript, javascript, python, go, rust]
+
+elements:
+  - type: domain
+    patterns: ["packages/domain/**", "crates/core/src/**"]
+  - type: infra
+    patterns: ["packages/infra/**"]
+  - type: auth
+    patterns: ["services/auth/**"]
+    entryPoints: ["__init__.py"]
+  - type: billing
+    patterns: ["services/billing/**"]
+  - type: go_svc
+    patterns: ["services/orders/**", "services/payments/**"]
+  - type: ui
+    patterns: ["apps/web/src/**"]
+
+allowMatrix:
+  domain: []
+  infra: [domain]
+  auth: []
+  billing: [auth]
+  go_svc: []
+  ui: [domain]
+
+rules:
+  default: deny
+  noCycles: error
+  encapsulateInternals: error
+  layout:
+    "apps/web/src/components/**": PascalCase
+
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.log($$$ARGS)"
+    message: "No console.log in domain"
+  - id: no-unwrap
+    languages: [rust]
+    elements: [domain]
+    pattern: "$X.unwrap()"
+    message: "No unwrap in domain"
+"#;
+
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let report = run_check(root, &spec, &CheckOptions::default()).unwrap();
+
+        let rules: Vec<&str> = report.violations.iter().map(|v| v.rule.as_str()).collect();
+        assert!(
+            rules.contains(&"boundaries/allow-matrix"),
+            "expected allow-matrix violation, got: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"boundaries/encapsulate-internals"),
+            "expected encapsulation violation, got: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"boundaries/no-cycles"),
+            "expected cycle violation, got: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"layout/naming"),
+            "expected layout violation, got: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"ast/no-console-log"),
+            "expected TS AST violation, got: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"ast/no-unwrap"),
+            "expected Rust AST violation, got: {rules:?}"
+        );
+    }
+}

@@ -1,0 +1,76 @@
+pub mod ast_rules;
+pub mod imports;
+pub mod resolver;
+
+use std::path::Path;
+
+use anyhow::{anyhow, Result};
+use polybound_spec::{Language, Violation};
+use tree_sitter::{Language as TsLanguage, Parser, Tree};
+
+pub use ast_rules::CompiledAstEngine;
+pub use imports::ExtractedImport;
+pub use resolver::WorkspaceManifest;
+
+#[derive(Debug, Clone)]
+pub struct FileAnalysis {
+    pub imports: Vec<ExtractedImport>,
+    pub ast_violations: Vec<Violation>,
+}
+
+pub fn ts_language_for(lang: Language, is_tsx: bool) -> TsLanguage {
+    match lang {
+        Language::TypeScript => {
+            if is_tsx {
+                tree_sitter_typescript::LANGUAGE_TSX.into()
+            } else {
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+            }
+        }
+        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Go => tree_sitter_go::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+    }
+}
+
+pub fn is_tsx_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("tsx"))
+        .unwrap_or(false)
+}
+
+pub fn parse_source(lang: Language, is_tsx: bool, source: &str) -> Result<(Tree, TsLanguage)> {
+    let ts_lang = ts_language_for(lang, is_tsx);
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).map_err(|e| {
+        anyhow!(
+            "failed to initialize tree-sitter grammar for {}: {e}",
+            lang.as_str()
+        )
+    })?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| anyhow!("tree-sitter failed to parse source for {}", lang.as_str()))?;
+    Ok((tree, ts_lang))
+}
+
+/// Single-pass file analysis: parses CST once and runs both import extraction and inline AST rules.
+pub fn analyze_file(
+    rel_path: &str,
+    lang: Language,
+    element: Option<&str>,
+    source: &str,
+    ast_engine: &CompiledAstEngine,
+) -> Result<FileAnalysis> {
+    let is_tsx = is_tsx_path(rel_path);
+    let (tree, ts_lang) = parse_source(lang, is_tsx, source)?;
+    let imports = imports::extract_imports(lang, &tree, source);
+    let ast_violations = ast_engine.evaluate_tree(rel_path, lang, element, source, &tree, &ts_lang);
+    Ok(FileAnalysis {
+        imports,
+        ast_violations,
+    })
+}

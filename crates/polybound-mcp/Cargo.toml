@@ -1,0 +1,18 @@
+[package]
+name = "polybound-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-overhead stdio MCP server exposing polybound architecture guardrails to AI coding agents"
+
+[dependencies]
+anyhow.workspace = true
+polybound-extract.workspace = true
+polybound-graph.workspace = true
+polybound-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

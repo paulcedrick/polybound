@@ -1,0 +1,16 @@
+[package]
+name = "polybound-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative architecture spec, glob classifier, and violation model for polybound"
+
+[dependencies]
+anyhow.workspace = true
+globset.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true

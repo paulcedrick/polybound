@@ -1,0 +1,20 @@
+[package]
+name = "polybound-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI for polybound: polyglot architecture boundaries, inline AST rules, and AI agent unification"
+
+[[bin]]
+name = "polybound"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+polybound-graph.workspace = true
+polybound-mcp.workspace = true
+polybound-spec.workspace = true
+polybound-sync.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "polybound-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Auto-sync AGENTS.md, Claude Code hooks, Cursor rules, and pre-commit hooks from polybound.yaml"
+
+[dependencies]
+anyhow.workspace = true
+polybound-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

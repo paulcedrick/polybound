@@ -1,0 +1,23 @@
+[package]
+name = "polybound-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Polyglot Tree-sitter import extraction, manifest resolution, and inline AST rule engine"
+
+[dependencies]
+anyhow.workspace = true
+globset.workspace = true
+polybound-spec.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+streaming-iterator.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
