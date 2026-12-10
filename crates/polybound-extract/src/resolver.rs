@@ -38,10 +38,10 @@ impl WorkspaceManifest {
         // Sort longest prefixes first for deterministic matching
         manifest
             .go_modules
-            .sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            .sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         manifest
             .ts_path_aliases
-            .sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            .sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         manifest
             .rust_crate_roots
             .sort_by_key(|b| std::cmp::Reverse(b.len()));

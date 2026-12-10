@@ -2,39 +2,67 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use polybound_spec::{AstRuleSpec, Language, PolyboundSpec, Severity, Violation, ViolationKind};
+use polybound_spec::{
+    AncestorFilter, AstMatcher, AstRuleSpec, Language, PolyboundSpec, Severity, StopBy, Violation,
+    ViolationKind,
+};
 use regex::Regex;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language as TsLanguage, Node, Query, QueryCursor, Tree};
 
-use crate::{parse_source, ts_language_for};
+use crate::{is_tsx_path, parse_source, ts_language_for};
 
 const SINGLE_PREFIX: &str = "__PB_META_";
 const MULTI_PREFIX: &str = "__PB_MULTI_";
 const META_SUFFIX: &str = "__";
 
 struct CompiledPattern {
-    lang: Language,
     source: String,
     tree: Tree,
     root_byte_range: (usize, usize),
     root_kind: String,
+    root_is_metavar: bool,
+}
+
+enum CompiledAncestorFilter {
+    Kinds(Vec<String>),
+    Matcher(Box<CompiledMatcher>),
+}
+
+struct CompiledMatcher {
+    patterns: HashMap<Language, CompiledPattern>,
+    /// Pre-compiled Tree-sitter S-expression queries keyed by `(Language, is_tsx)`.
+    queries: HashMap<(Language, bool), Query>,
+    kind: Option<String>,
+    regex: Option<Regex>,
+    has: Option<Box<CompiledMatcher>>,
+    not_has: Option<Box<CompiledMatcher>>,
+    inside: Option<CompiledAncestorFilter>,
+    not_inside: Option<CompiledAncestorFilter>,
+    stop_by: StopBy,
+    all: Vec<CompiledMatcher>,
+    any: Vec<CompiledMatcher>,
+    not: Option<Box<CompiledMatcher>>,
+    where_regexes: Vec<(String, Regex)>,
+    not_where_regexes: Vec<(String, Regex)>,
 }
 
 struct CompiledAstRule {
     spec: AstRuleSpec,
     paths: Option<GlobSet>,
     not_paths: Option<GlobSet>,
-    where_regexes: Vec<(String, Regex)>,
-    not_where_regexes: Vec<(String, Regex)>,
-    /// Pre-compiled structural patterns keyed by language.
-    patterns: HashMap<Language, CompiledPattern>,
-    /// Raw query strings keyed by language (compiled with exact TsLanguage including TSX).
-    raw_queries: HashMap<Language, String>,
+    matcher: CompiledMatcher,
+    target_langs: Vec<Language>,
 }
 
 pub struct CompiledAstEngine {
     rules: Vec<CompiledAstRule>,
+    /// Per-language index mapping anchor Tree-sitter `node.kind()` -> rule indices for single-pass dispatch.
+    by_kind: HashMap<Language, HashMap<String, Vec<usize>>>,
+    /// Per-language rules without a fixed root `node.kind()` anchor (e.g. `any` or pure `regex`).
+    wildcard: HashMap<Language, Vec<usize>>,
+    /// Per-language rules driven by a top-level Tree-sitter S-expression `query` / `queries`.
+    query_rules: HashMap<Language, Vec<usize>>,
 }
 
 impl CompiledAstEngine {
@@ -46,7 +74,34 @@ impl CompiledAstEngine {
             }
             rules.push(compile_rule(rule, &spec.languages)?);
         }
-        Ok(Self { rules })
+
+        let mut by_kind: HashMap<Language, HashMap<String, Vec<usize>>> = HashMap::new();
+        let mut wildcard: HashMap<Language, Vec<usize>> = HashMap::new();
+        let mut query_rules: HashMap<Language, Vec<usize>> = HashMap::new();
+
+        for (idx, rule) in rules.iter().enumerate() {
+            for &lang in &rule.target_langs {
+                if rule.matcher.is_top_level_query_driven(lang) {
+                    query_rules.entry(lang).or_default().push(idx);
+                } else if let Some(anchor) = rule.matcher.anchor_kind(lang) {
+                    by_kind
+                        .entry(lang)
+                        .or_default()
+                        .entry(anchor)
+                        .or_default()
+                        .push(idx);
+                } else {
+                    wildcard.entry(lang).or_default().push(idx);
+                }
+            }
+        }
+
+        Ok(Self {
+            rules,
+            by_kind,
+            wildcard,
+            query_rules,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -60,50 +115,82 @@ impl CompiledAstEngine {
         element: Option<&str>,
         source: &str,
         tree: &Tree,
-        ts_lang: &TsLanguage,
+        _ts_lang: &TsLanguage,
     ) -> Vec<Violation> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+
+        let applicable: Vec<bool> = self
+            .rules
+            .iter()
+            .map(|r| rule_applies(r, rel_path, lang, element))
+            .collect();
+
+        if !applicable.iter().any(|&a| a) {
+            return Vec::new();
+        }
+
+        let is_tsx = is_tsx_path(rel_path);
+        let src_bytes = source.as_bytes();
         let mut violations = Vec::new();
 
-        for rule in &self.rules {
-            if !rule_applies(rule, rel_path, lang, element) {
-                continue;
-            }
+        // 1. Single-pass CST walk dispatching by `node.kind()` + wildcard rules
+        let kind_map = self.by_kind.get(&lang);
+        let wildcards = self.wildcard.get(&lang).map(Vec::as_slice).unwrap_or(&[]);
+        if kind_map.is_some() || !wildcards.is_empty() {
+            self.walk_single_pass(
+                tree.root_node(),
+                lang,
+                is_tsx,
+                rel_path,
+                element,
+                src_bytes,
+                &applicable,
+                kind_map,
+                wildcards,
+                &mut violations,
+            );
+        }
 
-            // 1. Evaluate structural metavariable pattern if present
-            if let Some(pat) = rule.patterns.get(&lang) {
-                let mut matches = Vec::new();
-                collect_pattern_matches(pat, tree.root_node(), source.as_bytes(), &mut matches);
-                for (node, captures) in matches {
-                    if passes_context_predicates(rule, node, &captures) {
-                        violations.push(build_violation(rule, rel_path, element, node));
-                    }
+        // 2. Top-level pre-compiled Tree-sitter S-expression queries
+        if let Some(q_indices) = self.query_rules.get(&lang) {
+            for &idx in q_indices {
+                if !applicable[idx] {
+                    continue;
                 }
-            }
-
-            // 2. Evaluate raw Tree-sitter S-expression query if present
-            if let Some(query_str) = rule.raw_queries.get(&lang) {
-                if let Ok(query) = Query::new(ts_lang, query_str) {
-                    let capture_names = query.capture_names();
-                    let mut cursor = QueryCursor::new();
-                    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-                    while let Some(m) = matches.next() {
-                        if m.captures.is_empty() {
-                            continue;
-                        }
-                        let primary_node = m.captures[0].node;
-                        let mut captures: HashMap<String, String> = HashMap::new();
-                        for cap in m.captures {
-                            let name = capture_names[cap.index as usize].to_string();
-                            let text = cap
-                                .node
-                                .utf8_text(source.as_bytes())
-                                .unwrap_or("")
-                                .to_string();
-                            captures.insert(name, text);
-                        }
-                        if passes_context_predicates(rule, primary_node, &captures) {
-                            violations.push(build_violation(rule, rel_path, element, primary_node));
-                        }
+                let rule = &self.rules[idx];
+                let Some(query) = rule.matcher.queries.get(&(lang, is_tsx)) else {
+                    continue;
+                };
+                let capture_names = query.capture_names();
+                let mut cursor = QueryCursor::new();
+                let mut matches = cursor.matches(query, tree.root_node(), src_bytes);
+                while let Some(m) = matches.next() {
+                    if m.captures.is_empty() {
+                        continue;
+                    }
+                    let primary_node = m.captures[0].node;
+                    let mut captures = HashMap::new();
+                    for cap in m.captures {
+                        let name = capture_names[cap.index as usize].to_string();
+                        let text = cap.node.utf8_text(src_bytes).unwrap_or("").to_string();
+                        captures.insert(name, text);
+                    }
+                    if rule.matcher.matches_post_primary(
+                        primary_node,
+                        lang,
+                        is_tsx,
+                        src_bytes,
+                        &mut captures,
+                    ) {
+                        violations.push(build_violation(
+                            rule,
+                            rel_path,
+                            element,
+                            primary_node,
+                            &captures,
+                        ));
                     }
                 }
             }
@@ -111,12 +198,346 @@ impl CompiledAstEngine {
 
         violations
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_single_pass(
+        &self,
+        node: Node<'_>,
+        lang: Language,
+        is_tsx: bool,
+        rel_path: &str,
+        element: Option<&str>,
+        src: &[u8],
+        applicable: &[bool],
+        kind_map: Option<&HashMap<String, Vec<usize>>>,
+        wildcards: &[usize],
+        violations: &mut Vec<Violation>,
+    ) {
+        if let Some(map) = kind_map {
+            if let Some(indices) = map.get(node.kind()) {
+                for &idx in indices {
+                    if !applicable[idx] {
+                        continue;
+                    }
+                    let rule = &self.rules[idx];
+                    let mut captures = HashMap::new();
+                    if rule
+                        .matcher
+                        .matches_node(node, lang, is_tsx, src, &mut captures)
+                    {
+                        violations.push(build_violation(rule, rel_path, element, node, &captures));
+                    }
+                }
+            }
+        }
+
+        for &idx in wildcards {
+            if !applicable[idx] {
+                continue;
+            }
+            let rule = &self.rules[idx];
+            let mut captures = HashMap::new();
+            if rule
+                .matcher
+                .matches_node(node, lang, is_tsx, src, &mut captures)
+            {
+                violations.push(build_violation(rule, rel_path, element, node, &captures));
+            }
+        }
+
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk_single_pass(
+                child, lang, is_tsx, rel_path, element, src, applicable, kind_map, wildcards,
+                violations,
+            );
+        }
+    }
+}
+
+impl CompiledMatcher {
+    fn is_top_level_query_driven(&self, lang: Language) -> bool {
+        self.queries.contains_key(&(lang, false))
+            && !self.patterns.contains_key(&lang)
+            && self.kind.is_none()
+    }
+
+    fn anchor_kind(&self, lang: Language) -> Option<String> {
+        if let Some(k) = &self.kind {
+            return Some(k.clone());
+        }
+        if let Some(pat) = self.patterns.get(&lang) {
+            if !pat.root_is_metavar {
+                return Some(pat.root_kind.clone());
+            }
+        }
+        for sub in &self.all {
+            if let Some(anchor) = sub.anchor_kind(lang) {
+                return Some(anchor);
+            }
+        }
+        None
+    }
+
+    fn matches_node(
+        &self,
+        node: Node<'_>,
+        lang: Language,
+        is_tsx: bool,
+        src: &[u8],
+        captures: &mut HashMap<String, String>,
+    ) -> bool {
+        let mut local = captures.clone();
+
+        // 1. Atomic matchers on `node`
+        if let Some(expected_kind) = &self.kind {
+            if node.kind() != expected_kind {
+                return false;
+            }
+        }
+
+        if let Some(re) = &self.regex {
+            let text = node.utf8_text(src).unwrap_or("");
+            if !re.is_match(text) {
+                return false;
+            }
+        }
+
+        if let Some(pat) = self.patterns.get(&lang) {
+            let pat_root = locate_pattern_node(pat);
+            if !nodes_match(pat_root, pat.source.as_bytes(), node, src, &mut local) {
+                return false;
+            }
+        }
+
+        if let Some(query) = self.queries.get(&(lang, is_tsx)) {
+            if !query_matches_exact_node(query, node, src, &mut local) {
+                return false;
+            }
+        }
+
+        if !self.matches_post_primary(node, lang, is_tsx, src, &mut local) {
+            return false;
+        }
+
+        *captures = local;
+        true
+    }
+
+    /// Evaluates boolean combinators (`all`, `any`, `not`), relational predicates
+    /// (`inside`, `notInside`, `has`, `notHas`), and capture regex filters (`where`, `notWhere`).
+    fn matches_post_primary(
+        &self,
+        node: Node<'_>,
+        lang: Language,
+        is_tsx: bool,
+        src: &[u8],
+        local: &mut HashMap<String, String>,
+    ) -> bool {
+        // 2. Boolean combinators
+        for sub in &self.all {
+            if !sub.matches_node(node, lang, is_tsx, src, local) {
+                return false;
+            }
+        }
+
+        if !self.any.is_empty() {
+            let mut matched_any = false;
+            for sub in &self.any {
+                let mut branch = local.clone();
+                if sub.matches_node(node, lang, is_tsx, src, &mut branch) {
+                    *local = branch;
+                    matched_any = true;
+                    break;
+                }
+            }
+            if !matched_any {
+                return false;
+            }
+        }
+
+        if let Some(neg) = &self.not {
+            let mut probe = local.clone();
+            if neg.matches_node(node, lang, is_tsx, src, &mut probe) {
+                return false;
+            }
+        }
+
+        // 3. Ancestor relational predicates (`inside`, `notInside`)
+        if let Some(inside) = &self.inside {
+            if !matches_ancestor(inside, node, lang, is_tsx, src, local, false) {
+                return false;
+            }
+        }
+
+        if let Some(not_inside) = &self.not_inside {
+            let mut probe = local.clone();
+            if matches_ancestor(not_inside, node, lang, is_tsx, src, &mut probe, true) {
+                return false;
+            }
+        }
+
+        // 4. Descendant relational predicates (`has`, `notHas`)
+        if let Some(has_matcher) = &self.has {
+            if !has_descendant_match(node, has_matcher, lang, is_tsx, src, local) {
+                return false;
+            }
+        }
+
+        if let Some(not_has_matcher) = &self.not_has {
+            let mut probe = local.clone();
+            if has_descendant_match(node, not_has_matcher, lang, is_tsx, src, &mut probe) {
+                return false;
+            }
+        }
+
+        // 5. Capture regex predicates (`where`, `notWhere`)
+        for (cap_name, re) in &self.where_regexes {
+            match local.get(cap_name) {
+                Some(val) if re.is_match(val) => {}
+                _ => return false,
+            }
+        }
+
+        for (cap_name, re) in &self.not_where_regexes {
+            if let Some(val) = local.get(cap_name) {
+                if re.is_match(val) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+}
+
+fn query_matches_exact_node(
+    query: &Query,
+    node: Node<'_>,
+    src: &[u8],
+    captures: &mut HashMap<String, String>,
+) -> bool {
+    let capture_names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, node, src);
+    while let Some(m) = matches.next() {
+        if let Some(first) = m.captures.first() {
+            if first.node.id() == node.id() {
+                for cap in m.captures {
+                    let name = capture_names[cap.index as usize].to_string();
+                    let text = cap.node.utf8_text(src).unwrap_or("").to_string();
+                    captures.insert(name, text);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_ancestor(
+    filter: &CompiledAncestorFilter,
+    node: Node<'_>,
+    lang: Language,
+    is_tsx: bool,
+    src: &[u8],
+    captures: &mut HashMap<String, String>,
+    include_self_for_kinds: bool,
+) -> bool {
+    match filter {
+        CompiledAncestorFilter::Kinds(kinds) => {
+            if kinds.is_empty() {
+                return !include_self_for_kinds;
+            }
+            let mut cur = if include_self_for_kinds {
+                Some(node)
+            } else {
+                node.parent()
+            };
+            while let Some(p) = cur {
+                if kinds.iter().any(|k| k == p.kind()) {
+                    return true;
+                }
+                cur = p.parent();
+            }
+            false
+        }
+        CompiledAncestorFilter::Matcher(matcher) => {
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                let mut attempt = captures.clone();
+                if matcher.matches_node(p, lang, is_tsx, src, &mut attempt) {
+                    *captures = attempt;
+                    return true;
+                }
+                match &matcher.stop_by {
+                    StopBy::Neighbor => break,
+                    StopBy::Kind(stop_kind) if p.kind() == stop_kind => break,
+                    _ => cur = p.parent(),
+                }
+            }
+            false
+        }
+    }
+}
+
+fn has_descendant_match(
+    root: Node<'_>,
+    matcher: &CompiledMatcher,
+    lang: Language,
+    is_tsx: bool,
+    src: &[u8],
+    captures: &mut HashMap<String, String>,
+) -> bool {
+    search_descendants(root, matcher, lang, is_tsx, src, captures, true)
+}
+
+fn search_descendants(
+    parent: Node<'_>,
+    matcher: &CompiledMatcher,
+    lang: Language,
+    is_tsx: bool,
+    src: &[u8],
+    captures: &mut HashMap<String, String>,
+    is_root: bool,
+) -> bool {
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
+        let mut attempt = captures.clone();
+        if matcher.matches_node(child, lang, is_tsx, src, &mut attempt) {
+            *captures = attempt;
+            return true;
+        }
+
+        // For `export async function POST() { ... }`, the outer `export_statement`'s own
+        // `declaration` child IS the exported function itself — don't stop before entering its body.
+        let is_export_own_decl = is_root
+            && parent.kind() == "export_statement"
+            && parent
+                .child_by_field_name("declaration")
+                .map(|d| d.id() == child.id())
+                .unwrap_or(false);
+
+        let should_descend = match &matcher.stop_by {
+            StopBy::Neighbor => is_export_own_decl,
+            StopBy::Kind(stop_kind) => is_export_own_decl || child.kind() != stop_kind,
+            StopBy::End => true,
+        };
+
+        if should_descend && search_descendants(child, matcher, lang, is_tsx, src, captures, false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn compile_rule(spec: &AstRuleSpec, default_langs: &[Language]) -> Result<CompiledAstRule> {
     let target_langs: Vec<Language> = if spec.languages.is_empty() {
-        if !spec.queries.is_empty() {
-            spec.queries.keys().copied().collect()
+        let mut inferred = Vec::new();
+        spec.matcher.collect_query_languages(&mut inferred);
+        if !inferred.is_empty() {
+            inferred
         } else {
             default_langs.to_vec()
         }
@@ -126,7 +547,22 @@ fn compile_rule(spec: &AstRuleSpec, default_langs: &[Language]) -> Result<Compil
 
     let paths = build_optional_globset(&spec.paths, &spec.id)?;
     let not_paths = build_optional_globset(&spec.not_paths, &spec.id)?;
+    let matcher = compile_matcher(&spec.matcher, &spec.id, &target_langs)?;
 
+    Ok(CompiledAstRule {
+        spec: spec.clone(),
+        paths,
+        not_paths,
+        matcher,
+        target_langs,
+    })
+}
+
+fn compile_matcher(
+    spec: &AstMatcher,
+    rule_id: &str,
+    target_langs: &[Language],
+) -> Result<CompiledMatcher> {
     let mut where_regexes = Vec::new();
     for (k, v) in &spec.where_clauses {
         where_regexes.push((k.clone(), Regex::new(v)?));
@@ -136,13 +572,17 @@ fn compile_rule(spec: &AstRuleSpec, default_langs: &[Language]) -> Result<Compil
         not_where_regexes.push((k.clone(), Regex::new(v)?));
     }
 
+    let regex = match &spec.regex {
+        Some(r) => Some(Regex::new(r)?),
+        None => None,
+    };
+
     let mut patterns = HashMap::new();
     if let Some(pat_str) = &spec.pattern {
-        for &lang in &target_langs {
+        for &lang in target_langs {
             let compiled = compile_pattern(lang, pat_str).with_context(|| {
                 format!(
-                    "failed to compile AST pattern for rule '{}' ({})",
-                    spec.id,
+                    "failed to compile AST pattern for rule '{rule_id}' ({})",
                     lang.as_str()
                 )
             })?;
@@ -150,42 +590,100 @@ fn compile_rule(spec: &AstRuleSpec, default_langs: &[Language]) -> Result<Compil
         }
     }
 
-    let mut raw_queries = HashMap::new();
+    let mut queries = HashMap::new();
     if let Some(q) = &spec.query {
-        for &lang in &target_langs {
-            // Validate S-expression query upfront
-            let ts_lang = ts_language_for(lang, false);
-            Query::new(&ts_lang, q).with_context(|| {
-                format!(
-                    "invalid tree-sitter query in astRule '{}' for {}",
-                    spec.id,
-                    lang.as_str()
-                )
-            })?;
-            raw_queries.insert(lang, q.clone());
+        for &lang in target_langs {
+            insert_compiled_query(&mut queries, lang, q, rule_id)?;
         }
     }
     for (&lang, q) in &spec.queries {
-        let ts_lang = ts_language_for(lang, false);
-        Query::new(&ts_lang, q).with_context(|| {
-            format!(
-                "invalid tree-sitter query in astRule '{}' for {}",
-                spec.id,
-                lang.as_str()
-            )
-        })?;
-        raw_queries.insert(lang, q.clone());
+        insert_compiled_query(&mut queries, lang, q, rule_id)?;
     }
 
-    Ok(CompiledAstRule {
-        spec: spec.clone(),
-        paths,
-        not_paths,
+    let has = match &spec.has {
+        Some(m) => Some(Box::new(compile_matcher(m, rule_id, target_langs)?)),
+        None => None,
+    };
+    let not_has = match &spec.not_has {
+        Some(m) => Some(Box::new(compile_matcher(m, rule_id, target_langs)?)),
+        None => None,
+    };
+    let inside = match &spec.inside {
+        Some(AncestorFilter::Kinds(k)) if !k.is_empty() => {
+            Some(CompiledAncestorFilter::Kinds(k.clone()))
+        }
+        Some(AncestorFilter::Kinds(_)) => None,
+        Some(AncestorFilter::Matcher(m)) => Some(CompiledAncestorFilter::Matcher(Box::new(
+            compile_matcher(m, rule_id, target_langs)?,
+        ))),
+        None => None,
+    };
+    let not_inside = match &spec.not_inside {
+        Some(AncestorFilter::Kinds(k)) if !k.is_empty() => {
+            Some(CompiledAncestorFilter::Kinds(k.clone()))
+        }
+        Some(AncestorFilter::Kinds(_)) => None,
+        Some(AncestorFilter::Matcher(m)) => Some(CompiledAncestorFilter::Matcher(Box::new(
+            compile_matcher(m, rule_id, target_langs)?,
+        ))),
+        None => None,
+    };
+
+    let mut all = Vec::with_capacity(spec.all.len());
+    for sub in &spec.all {
+        all.push(compile_matcher(sub, rule_id, target_langs)?);
+    }
+
+    let mut any = Vec::with_capacity(spec.any.len());
+    for sub in &spec.any {
+        any.push(compile_matcher(sub, rule_id, target_langs)?);
+    }
+
+    let not = match &spec.not {
+        Some(m) => Some(Box::new(compile_matcher(m, rule_id, target_langs)?)),
+        None => None,
+    };
+
+    Ok(CompiledMatcher {
+        patterns,
+        queries,
+        kind: spec.kind.clone(),
+        regex,
+        has,
+        not_has,
+        inside,
+        not_inside,
+        stop_by: spec.stop_by.clone(),
+        all,
+        any,
+        not,
         where_regexes,
         not_where_regexes,
-        patterns,
-        raw_queries,
     })
+}
+
+fn insert_compiled_query(
+    queries: &mut HashMap<(Language, bool), Query>,
+    lang: Language,
+    q: &str,
+    rule_id: &str,
+) -> Result<()> {
+    let ts_lang = ts_language_for(lang, false);
+    let compiled = Query::new(&ts_lang, q).with_context(|| {
+        format!(
+            "invalid tree-sitter query in astRule '{rule_id}' for {}",
+            lang.as_str()
+        )
+    })?;
+    queries.insert((lang, false), compiled);
+
+    if lang == Language::TypeScript {
+        let tsx_lang = ts_language_for(lang, true);
+        if let Ok(compiled_tsx) = Query::new(&tsx_lang, q) {
+            queries.insert((lang, true), compiled_tsx);
+        }
+    }
+    Ok(())
 }
 
 fn build_optional_globset(globs: &[String], rule_id: &str) -> Result<Option<GlobSet>> {
@@ -229,56 +727,22 @@ fn rule_applies(
     true
 }
 
-fn passes_context_predicates(
-    rule: &CompiledAstRule,
-    node: Node<'_>,
-    captures: &HashMap<String, String>,
-) -> bool {
-    // `inside`: at least one ancestor must match one of the specified AST node kinds
-    if !rule.spec.inside.is_empty() {
-        let mut found = false;
-        let mut cur = node.parent();
-        while let Some(p) = cur {
-            if rule.spec.inside.iter().any(|k| k == p.kind()) {
-                found = true;
-                break;
-            }
-            cur = p.parent();
-        }
-        if !found {
-            return false;
-        }
+fn interpolate_captures(template: &str, captures: &HashMap<String, String>) -> String {
+    if captures.is_empty() || !template.contains('$') {
+        return template.to_string();
     }
-
-    // `notInside`: no ancestor (nor self) may match any forbidden AST node kind
-    if !rule.spec.not_inside.is_empty() {
-        let mut cur = Some(node);
-        while let Some(p) = cur {
-            if rule.spec.not_inside.iter().any(|k| k == p.kind()) {
-                return false;
-            }
-            cur = p.parent();
-        }
-    }
-
-    // `where`: capture text must match regex
-    for (cap_name, re) in &rule.where_regexes {
-        match captures.get(cap_name) {
-            Some(val) if re.is_match(val) => {}
-            _ => return false,
-        }
-    }
-
-    // `notWhere`: capture text must NOT match regex
-    for (cap_name, re) in &rule.not_where_regexes {
-        if let Some(val) = captures.get(cap_name) {
-            if re.is_match(val) {
-                return false;
+    let mut keys: Vec<&String> = captures.keys().collect();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let mut out = template.to_string();
+    for key in keys {
+        if let Some(val) = captures.get(key) {
+            let token = format!("${key}");
+            if out.contains(&token) {
+                out = out.replace(&token, val);
             }
         }
     }
-
-    true
+    out
 }
 
 fn build_violation(
@@ -286,6 +750,7 @@ fn build_violation(
     rel_path: &str,
     element: Option<&str>,
     node: Node<'_>,
+    captures: &HashMap<String, String>,
 ) -> Violation {
     let pos = node.start_position();
     Violation {
@@ -299,12 +764,18 @@ fn build_violation(
         file: rel_path.to_string(),
         line: Some(pos.row + 1),
         column: Some(pos.column + 1),
+        byte_start: Some(node.start_byte()),
+        byte_end: Some(node.end_byte()),
         from_element: element.map(ToString::to_string),
         to_element: None,
         import_specifier: None,
         target_file: None,
-        message: rule.spec.message.clone(),
-        remediation: rule.spec.remediation.clone(),
+        message: interpolate_captures(&rule.spec.message, captures),
+        remediation: rule
+            .spec
+            .remediation
+            .as_deref()
+            .map(|r| interpolate_captures(r, captures)),
         adr: rule.spec.adr.clone(),
     }
 }
@@ -366,19 +837,20 @@ fn compile_pattern(lang: Language, raw_pattern: &str) -> Result<CompiledPattern>
     let target = unwrap_pattern_root(tree.root_node(), source.as_bytes());
     let root_byte_range = (target.start_byte(), target.end_byte());
     let root_kind = target.kind().to_string();
+    let target_text = target.utf8_text(source.as_bytes()).unwrap_or("");
+    let root_is_metavar =
+        parse_single_meta(target_text).is_some() || parse_multi_meta(target_text).is_some();
 
     Ok(CompiledPattern {
-        lang,
         source,
         tree,
         root_byte_range,
         root_kind,
+        root_is_metavar,
     })
 }
 
 fn unwrap_pattern_root<'a>(root: Node<'a>, src: &[u8]) -> Node<'a> {
-    // If wrapped in `fn __pb_wrap__() { ... }` or `package __pb; func __pb_wrap__() { ... }`,
-    // descend straight into the synthetic function's block body.
     if let Some(body) = find_wrapper_body(root, src) {
         return unwrap_single_containers(body);
     }
@@ -451,54 +923,17 @@ fn locate_pattern_node<'a>(pat: &'a CompiledPattern) -> Node<'a> {
 }
 
 fn parse_single_meta(text: &str) -> Option<&str> {
-    let trimmed = text.trim();
+    let trimmed = text.trim().trim_end_matches(';').trim();
     trimmed
         .strip_prefix(SINGLE_PREFIX)
         .and_then(|s| s.strip_suffix(META_SUFFIX))
 }
 
 fn parse_multi_meta(text: &str) -> Option<&str> {
-    let trimmed = text.trim();
+    let trimmed = text.trim().trim_end_matches(';').trim();
     trimmed
         .strip_prefix(MULTI_PREFIX)
         .and_then(|s| s.strip_suffix(META_SUFFIX))
-}
-
-fn collect_pattern_matches<'a>(
-    pat: &CompiledPattern,
-    candidate: Node<'a>,
-    src: &[u8],
-    out: &mut Vec<(Node<'a>, HashMap<String, String>)>,
-) {
-    let pat_root = locate_pattern_node(pat);
-    walk_and_match(
-        pat_root,
-        pat.source.as_bytes(),
-        candidate,
-        src,
-        pat.lang,
-        out,
-    );
-}
-
-fn walk_and_match<'a>(
-    pat_root: Node<'_>,
-    pat_src: &[u8],
-    node: Node<'a>,
-    src: &[u8],
-    lang: Language,
-    out: &mut Vec<(Node<'a>, HashMap<String, String>)>,
-) {
-    let _ = lang;
-    let mut captures = HashMap::new();
-    if nodes_match(pat_root, pat_src, node, src, &mut captures) {
-        out.push((node, captures));
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_and_match(pat_root, pat_src, child, src, lang, out);
-    }
 }
 
 fn nodes_match(
@@ -563,6 +998,20 @@ fn nodes_match(
         .collect();
 
     if p_children.is_empty() && c_children.is_empty() {
+        // Empty container/block nodes match regardless of internal whitespace or stripped comments
+        if matches!(
+            pat.kind(),
+            "statement_block"
+                | "block"
+                | "declaration_list"
+                | "formal_parameters"
+                | "arguments"
+                | "parameters"
+                | "argument_list"
+                | "compound_statement"
+        ) {
+            return true;
+        }
         // Leaf comparison (identifiers, literals, operators)
         return pat_text.trim() == cand_text.trim();
     }
@@ -669,6 +1118,8 @@ astRules:
         .unwrap();
         assert_eq!(ts_res.ast_violations.len(), 1);
         assert_eq!(ts_res.ast_violations[0].rule, "ast/no-console-log");
+        assert!(ts_res.ast_violations[0].byte_start.is_some());
+        assert!(ts_res.ast_violations[0].byte_end.is_some());
 
         let rs_src = "fn f(x: Option<i32>) -> i32 { x.unwrap() }";
         let rs_res =
@@ -708,5 +1159,270 @@ astRules:
         .unwrap();
         assert_eq!(py_res.ast_violations.len(), 1);
         assert_eq!(py_res.ast_violations[0].rule, "ast/no-raw-sql");
+    }
+
+    #[test]
+    fn enforces_not_has_with_any_and_capture_interpolation_on_api_handlers() {
+        let yaml = r#"
+version: 1
+elements:
+  - type: ui
+    patterns: ["apps/web/src/**"]
+astRules:
+  - id: api-handlers-require-auth
+    languages: [typescript]
+    elements: [ui]
+    paths: ["**/api/**"]
+    pattern: "export async function $NAME($$$PARAMS) { $$$BODY }"
+    where:
+      NAME: "^(GET|POST|PUT|DELETE|PATCH)$"
+    notHas:
+      any:
+        - pattern: "requireAuth($$$)"
+        - pattern: "getServerSession($$$)"
+    message: "Exported API handler '$NAME' is missing an auth check"
+    remediation: "Call requireAuth() inside $NAME."
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        let bad_handler = r#"
+export async function POST(req: Request) {
+  const body = await req.json();
+  return Response.json(body);
+}
+"#;
+        let bad_res = analyze_file(
+            "apps/web/src/api/orders/route.ts",
+            Language::TypeScript,
+            Some("ui"),
+            bad_handler,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(bad_res.ast_violations.len(), 1);
+        assert_eq!(
+            bad_res.ast_violations[0].message,
+            "Exported API handler 'POST' is missing an auth check"
+        );
+        assert_eq!(
+            bad_res.ast_violations[0].remediation.as_deref(),
+            Some("Call requireAuth() inside POST.")
+        );
+
+        let good_handler = r#"
+export async function GET(req: Request) {
+  const session = await getServerSession(req);
+  return Response.json({ session });
+}
+"#;
+        let good_res = analyze_file(
+            "apps/web/src/api/orders/route.ts",
+            Language::TypeScript,
+            Some("ui"),
+            good_handler,
+            &engine,
+        )
+        .unwrap();
+        assert!(good_res.ast_violations.is_empty());
+    }
+
+    #[test]
+    fn respects_stop_by_in_not_has_for_nested_functions() {
+        let yaml = r#"
+version: 1
+elements:
+  - type: ui
+    patterns: ["apps/**"]
+astRules:
+  - id: strict-auth-scope
+    languages: [typescript]
+    elements: [ui]
+    pattern: "export async function $NAME($$$PARAMS) { $$$BODY }"
+    where:
+      NAME: "^DELETE$"
+    notHas:
+      stopBy: function_declaration
+      pattern: "requireAuth($$$)"
+    message: "Handler '$NAME' must call requireAuth directly in its own scope"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        // Auth only exists inside an uncalled inner helper function -> must still flag!
+        let nested_only = r#"
+export async function DELETE(req: Request) {
+  function unusedHelper() {
+    requireAuth(req);
+  }
+  await db.deleteAll();
+}
+"#;
+        let res = analyze_file(
+            "apps/api/route.ts",
+            Language::TypeScript,
+            Some("ui"),
+            nested_only,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(res.ast_violations.len(), 1);
+
+        // Auth called directly in DELETE body -> must pass!
+        let direct_call = r#"
+export async function DELETE(req: Request) {
+  await requireAuth(req);
+  await db.deleteAll();
+}
+"#;
+        let ok = analyze_file(
+            "apps/api/route.ts",
+            Language::TypeScript,
+            Some("ui"),
+            direct_call,
+            &engine,
+        )
+        .unwrap();
+        assert!(ok.ast_violations.is_empty());
+    }
+
+    #[test]
+    fn matches_all_not_has_empty_catch_and_recursive_inside() {
+        let yaml = r#"
+version: 1
+elements:
+  - type: app
+    patterns: ["src/**"]
+astRules:
+  - id: no-empty-catch
+    languages: [typescript]
+    elements: [app]
+    pattern: "try { $$$TRY } catch ($ERR) {}"
+    message: "Do not swallow errors in empty catch($ERR) block"
+  - id: no-fetch-in-loop
+    languages: [typescript]
+    elements: [app]
+    all:
+      - pattern: "fetch($$$ARGS)"
+      - inside:
+          kind: "for_statement"
+      - not:
+          pattern: "fetch('/health')"
+    message: "Avoid calling fetch() inside for loops"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        let ts_src = r#"
+try {
+  doWork();
+} catch (err) {
+  // silently ignored
+}
+for (let i = 0; i < 3; i++) {
+  fetch('/orders/' + i);
+  fetch('/health');
+}
+"#;
+        let res = analyze_file(
+            "src/run.ts",
+            Language::TypeScript,
+            Some("app"),
+            ts_src,
+            &engine,
+        )
+        .unwrap();
+        let rules: Vec<&str> = res.ast_violations.iter().map(|v| v.rule.as_str()).collect();
+        assert!(rules.contains(&"ast/no-empty-catch"), "got: {rules:?}");
+        assert!(rules.contains(&"ast/no-fetch-in-loop"), "got: {rules:?}");
+        assert_eq!(res.ast_violations.len(), 2);
+    }
+
+    #[test]
+    fn builtin_presets_compile_and_catch_polyglot_violations() {
+        let yaml = r#"
+version: 1
+extends: ["preset:hexagonal", "preset:agent-guardrails"]
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        // TypeScript: console.log in domain + empty catch + eval()
+        let ts_res = analyze_file(
+            "src/domain/order.ts",
+            Language::TypeScript,
+            Some("domain"),
+            "console.log('x');\ntry { work(); } catch (e) {}\neval('1+1');\n",
+            &engine,
+        )
+        .unwrap();
+        let ts_rules: Vec<&str> = ts_res
+            .ast_violations
+            .iter()
+            .map(|v| v.rule.as_str())
+            .collect();
+        assert!(
+            ts_rules.contains(&"ast/no-console-log-in-core"),
+            "got: {ts_rules:?}"
+        );
+        assert!(
+            ts_rules.contains(&"ast/no-empty-catch"),
+            "got: {ts_rules:?}"
+        );
+        assert!(
+            ts_rules.contains(&"ast/no-eval-dynamic"),
+            "got: {ts_rules:?}"
+        );
+
+        // Rust: .unwrap(), todo!(), dbg!()
+        let rs_res = analyze_file(
+            "src/domain/lib.rs",
+            Language::Rust,
+            Some("domain"),
+            "fn f(x: Option<i32>) { let y = x.unwrap(); dbg!(y); todo!(); }",
+            &engine,
+        )
+        .unwrap();
+        let rs_rules: Vec<&str> = rs_res
+            .ast_violations
+            .iter()
+            .map(|v| v.rule.as_str())
+            .collect();
+        assert!(
+            rs_rules.contains(&"ast/no-rust-unwrap"),
+            "got: {rs_rules:?}"
+        );
+        assert!(rs_rules.contains(&"ast/no-rust-todo"), "got: {rs_rules:?}");
+        assert!(rs_rules.contains(&"ast/no-rust-dbg"), "got: {rs_rules:?}");
+
+        // Python: bare except pass caught, logged except passes
+        let py_bad = "try:\n    work()\nexcept Exception:\n    pass\n";
+        let py_res = analyze_file(
+            "src/domain/jobs.py",
+            Language::Python,
+            Some("domain"),
+            py_bad,
+            &engine,
+        )
+        .unwrap();
+        assert!(
+            py_res
+                .ast_violations
+                .iter()
+                .any(|v| v.rule == "ast/no-python-swallowed-except"),
+            "expected swallowed except violation, got: {:?}",
+            py_res.ast_violations
+        );
+
+        let py_good = "try:\n    work()\nexcept Exception as err:\n    log(err)\n";
+        let py_ok = analyze_file(
+            "src/domain/jobs.py",
+            Language::Python,
+            Some("domain"),
+            py_good,
+            &engine,
+        )
+        .unwrap();
+        assert!(py_ok.ast_violations.is_empty());
     }
 }

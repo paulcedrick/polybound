@@ -45,4 +45,5 @@ tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-go = "0.23"
 tree-sitter-rust = "0.23"
+miette = { version = "7", features = ["fancy"] }
 tempfile = "3.14"

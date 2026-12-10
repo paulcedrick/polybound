@@ -6,6 +6,8 @@ pub struct ExtractedImport {
     pub specifier: String,
     pub line: usize,
     pub column: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
     pub is_type_only: bool,
 }
 
@@ -48,9 +50,9 @@ fn unquote(s: &str) -> String {
     trimmed.to_string()
 }
 
-fn pos(node: Node<'_>) -> (usize, usize) {
+fn pos_and_span(node: Node<'_>) -> (usize, usize, usize, usize) {
     let p = node.start_position();
-    (p.row + 1, p.column + 1)
+    (p.row + 1, p.column + 1, node.start_byte(), node.end_byte())
 }
 
 // =========================================================================
@@ -63,12 +65,14 @@ fn extract_js_ts(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
             if let Some(source_node) = node.child_by_field_name("source") {
                 let raw = unquote(node_text(source_node, src));
                 let is_type_only = is_ts_type_only_import(node, src);
-                let (line, column) = pos(source_node);
+                let (line, column, byte_start, byte_end) = pos_and_span(source_node);
                 if !raw.is_empty() {
                     out.push(ExtractedImport {
                         specifier: raw,
                         line,
                         column,
+                        byte_start,
+                        byte_end,
                         is_type_only,
                     });
                 }
@@ -79,12 +83,14 @@ fn extract_js_ts(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
             if let Some(source_node) = node.child_by_field_name("source") {
                 let raw = unquote(node_text(source_node, src));
                 let is_type_only = is_ts_type_only_import(node, src);
-                let (line, column) = pos(source_node);
+                let (line, column, byte_start, byte_end) = pos_and_span(source_node);
                 if !raw.is_empty() {
                     out.push(ExtractedImport {
                         specifier: raw,
                         line,
                         column,
+                        byte_start,
+                        byte_end,
                         is_type_only,
                     });
                 }
@@ -101,11 +107,13 @@ fn extract_js_ts(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                             if child.kind() == "string" || child.kind() == "template_string" {
                                 let raw = unquote(node_text(child, src));
                                 if !raw.is_empty() && !raw.contains("${") {
-                                    let (line, column) = pos(child);
+                                    let (line, column, byte_start, byte_end) = pos_and_span(child);
                                     out.push(ExtractedImport {
                                         specifier: raw,
                                         line,
                                         column,
+                                        byte_start,
+                                        byte_end,
                                         is_type_only: false,
                                     });
                                 }
@@ -152,11 +160,13 @@ fn extract_python(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                 if let Some(n) = target {
                     let spec = node_text(n, src).trim().to_string();
                     if !spec.is_empty() {
-                        let (line, column) = pos(n);
+                        let (line, column, byte_start, byte_end) = pos_and_span(n);
                         out.push(ExtractedImport {
                             specifier: spec,
                             line,
                             column,
+                            byte_start,
+                            byte_end,
                             is_type_only: false,
                         });
                     }
@@ -170,10 +180,10 @@ fn extract_python(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                 .map(|m| node_text(m, src).trim().to_string())
                 .unwrap_or_default();
 
-            let (line, column) = node
+            let (line, column, byte_start, byte_end) = node
                 .child_by_field_name("module_name")
-                .map(pos)
-                .unwrap_or_else(|| pos(node));
+                .map(pos_and_span)
+                .unwrap_or_else(|| pos_and_span(node));
 
             // Collect imported names to allow resolving `from pkg import submod`
             let mut imported_names = Vec::new();
@@ -200,6 +210,8 @@ fn extract_python(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                             specifier: format!("{module_part}{name}"),
                             line,
                             column,
+                            byte_start,
+                            byte_end,
                             is_type_only: false,
                         });
                     }
@@ -208,6 +220,8 @@ fn extract_python(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                         specifier: module_part.clone(),
                         line,
                         column,
+                        byte_start,
+                        byte_end,
                         is_type_only: false,
                     });
                 }
@@ -232,11 +246,13 @@ fn extract_go(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
         if let Some(path_node) = node.child_by_field_name("path") {
             let spec = unquote(node_text(path_node, src));
             if !spec.is_empty() {
-                let (line, column) = pos(path_node);
+                let (line, column, byte_start, byte_end) = pos_and_span(path_node);
                 out.push(ExtractedImport {
                     specifier: spec,
                     line,
                     column,
+                    byte_start,
+                    byte_end,
                     is_type_only: false,
                 });
             }
@@ -260,7 +276,7 @@ fn extract_rust(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
             if let Some(arg) = node.child_by_field_name("argument") {
                 let mut paths = Vec::new();
                 collect_rust_use_paths(arg, src, "", &mut paths);
-                let (line, column) = pos(arg);
+                let (line, column, byte_start, byte_end) = pos_and_span(arg);
                 for p in paths {
                     let clean = p.trim_start_matches("::").to_string();
                     if !clean.is_empty() {
@@ -268,6 +284,8 @@ fn extract_rust(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                             specifier: clean,
                             line,
                             column,
+                            byte_start,
+                            byte_end,
                             is_type_only: false,
                         });
                     }
@@ -281,11 +299,13 @@ fn extract_rust(node: Node<'_>, src: &[u8], out: &mut Vec<ExtractedImport>) {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = node_text(name_node, src).trim();
                     if !name.is_empty() {
-                        let (line, column) = pos(name_node);
+                        let (line, column, byte_start, byte_end) = pos_and_span(name_node);
                         out.push(ExtractedImport {
                             specifier: format!("mod::{name}"),
                             line,
                             column,
+                            byte_start,
+                            byte_end,
                             is_type_only: false,
                         });
                     }

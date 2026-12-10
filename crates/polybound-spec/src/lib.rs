@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod classifier;
+pub mod presets;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use baseline::Baseline;
 pub use classifier::{ElementClassifier, LayoutCheck};
+pub use presets::{builtin_presets, find_builtin_preset, PresetInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,6 +205,181 @@ pub struct RemediationHint {
     pub adr: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StopBy {
+    #[default]
+    End,
+    Neighbor,
+    Kind(String),
+}
+
+impl Serialize for StopBy {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::End => serializer.serialize_str("end"),
+            Self::Neighbor => serializer.serialize_str("neighbor"),
+            Self::Kind(k) => serializer.serialize_str(k),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StopBy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "end" => Ok(Self::End),
+            "neighbor" => Ok(Self::Neighbor),
+            other => Ok(Self::Kind(other.to_string())),
+        }
+    }
+}
+
+/// Filter for `inside` / `notInside`: accepts either the legacy list of Tree-sitter
+/// node kind names (e.g. `["function_declaration"]`) or a full recursive `AstMatcher`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AncestorFilter {
+    Kinds(Vec<String>),
+    Matcher(Box<AstMatcher>),
+}
+
+impl AncestorFilter {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Kinds(v) => v.is_empty(),
+            Self::Matcher(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AstMatcher {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queries: BTreeMap<Language, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has: Option<Box<AstMatcher>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_has: Option<Box<AstMatcher>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<AncestorFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_inside: Option<AncestorFilter>,
+    #[serde(default)]
+    pub stop_by: StopBy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<AstMatcher>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<AstMatcher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not: Option<Box<AstMatcher>>,
+    #[serde(default, rename = "where", skip_serializing_if = "BTreeMap::is_empty")]
+    pub where_clauses: BTreeMap<String, String>,
+    #[serde(
+        default,
+        rename = "notWhere",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub not_where: BTreeMap<String, String>,
+}
+
+impl AstMatcher {
+    pub fn has_primary_clause(&self) -> bool {
+        self.pattern.is_some()
+            || self.query.is_some()
+            || !self.queries.is_empty()
+            || self.kind.is_some()
+            || self.regex.is_some()
+            || self.has.is_some()
+            || self.not_has.is_some()
+            || !self.all.is_empty()
+            || !self.any.is_empty()
+            || self.not.is_some()
+    }
+
+    pub fn collect_query_languages(&self, out: &mut Vec<Language>) {
+        for &lang in self.queries.keys() {
+            if !out.contains(&lang) {
+                out.push(lang);
+            }
+        }
+        if let Some(m) = &self.has {
+            m.collect_query_languages(out);
+        }
+        if let Some(m) = &self.not_has {
+            m.collect_query_languages(out);
+        }
+        if let Some(AncestorFilter::Matcher(m)) = &self.inside {
+            m.collect_query_languages(out);
+        }
+        if let Some(AncestorFilter::Matcher(m)) = &self.not_inside {
+            m.collect_query_languages(out);
+        }
+        for sub in &self.all {
+            sub.collect_query_languages(out);
+        }
+        for sub in &self.any {
+            sub.collect_query_languages(out);
+        }
+        if let Some(m) = &self.not {
+            m.collect_query_languages(out);
+        }
+    }
+
+    pub fn validate(&self, rule_id: &str) -> Result<()> {
+        if let Some(re) = &self.regex {
+            regex::Regex::new(re)
+                .with_context(|| format!("invalid regex in astRule '{rule_id}': {re}"))?;
+        }
+        for (cap, pat) in &self.where_clauses {
+            regex::Regex::new(pat).with_context(|| {
+                format!("invalid regex in astRule '{rule_id}' where.{cap}: {pat}")
+            })?;
+        }
+        for (cap, pat) in &self.not_where {
+            regex::Regex::new(pat).with_context(|| {
+                format!("invalid regex in astRule '{rule_id}' notWhere.{cap}: {pat}")
+            })?;
+        }
+        if let Some(m) = &self.has {
+            m.validate(rule_id)?;
+        }
+        if let Some(m) = &self.not_has {
+            m.validate(rule_id)?;
+        }
+        if let Some(AncestorFilter::Matcher(m)) = &self.inside {
+            m.validate(rule_id)?;
+        }
+        if let Some(AncestorFilter::Matcher(m)) = &self.not_inside {
+            m.validate(rule_id)?;
+        }
+        for sub in &self.all {
+            sub.validate(rule_id)?;
+        }
+        for sub in &self.any {
+            sub.validate(rule_id)?;
+        }
+        if let Some(m) = &self.not {
+            m.validate(rule_id)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AstRuleSpec {
@@ -217,20 +394,8 @@ pub struct AstRuleSpec {
     pub not_paths: Vec<String>,
     #[serde(default)]
     pub severity: Severity,
-    #[serde(default)]
-    pub pattern: Option<String>,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub queries: BTreeMap<Language, String>,
-    #[serde(default)]
-    pub inside: Vec<String>,
-    #[serde(default)]
-    pub not_inside: Vec<String>,
-    #[serde(default, rename = "where")]
-    pub where_clauses: BTreeMap<String, String>,
-    #[serde(default, rename = "notWhere")]
-    pub not_where: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub matcher: AstMatcher,
     pub message: String,
     #[serde(default)]
     pub remediation: Option<String>,
@@ -260,6 +425,8 @@ pub struct SyncConfig {
 pub struct PolyboundSpec {
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<String>,
     #[serde(default = "Language::all")]
     pub languages: Vec<Language>,
     #[serde(default)]
@@ -282,18 +449,11 @@ pub struct PolyboundSpec {
 
 impl PolyboundSpec {
     pub fn load(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let spec: Self = serde_yaml::from_str(&content)
-            .with_context(|| format!("failed to parse YAML in {}", path.display()))?;
-        spec.validate()?;
-        Ok(spec)
+        presets::load_and_resolve_path(path)
     }
 
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
-        let spec: Self = serde_yaml::from_str(yaml).context("failed to parse polybound YAML")?;
-        spec.validate()?;
-        Ok(spec)
+        presets::load_and_resolve_str(yaml)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -316,9 +476,12 @@ impl PolyboundSpec {
         }
 
         for rule in &self.ast_rules {
-            if rule.pattern.is_none() && rule.query.is_none() && rule.queries.is_empty() {
+            if !rule.severity.is_enabled() {
+                continue;
+            }
+            if !rule.matcher.has_primary_clause() {
                 bail!(
-                    "astRule '{}' must specify at least one of 'pattern', 'query', or 'queries'",
+                    "astRule '{}' must specify at least one matcher clause (pattern, query, queries, kind, regex, has, notHas, all, any, or not)",
                     rule.id
                 );
             }
@@ -327,19 +490,7 @@ impl PolyboundSpec {
                     bail!("astRule '{}' references unknown element '{elem}'", rule.id);
                 }
             }
-            for (cap, pat) in &rule.where_clauses {
-                regex::Regex::new(pat).with_context(|| {
-                    format!("invalid regex in astRule '{}' where.{cap}: {pat}", rule.id)
-                })?;
-            }
-            for (cap, pat) in &rule.not_where {
-                regex::Regex::new(pat).with_context(|| {
-                    format!(
-                        "invalid regex in astRule '{}' notWhere.{cap}: {pat}",
-                        rule.id
-                    )
-                })?;
-            }
+            rule.matcher.validate(&rule.id)?;
         }
 
         Ok(())
@@ -444,6 +595,10 @@ pub struct Violation {
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_end: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_element: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
