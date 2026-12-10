@@ -21,12 +21,20 @@
   - `polybound sync`: Auto-syncs a live architecture summary into `AGENTS.md`, Claude Code hooks (`.claude/settings.json`), and Cursor rules (`.cursor/rules/polybound.mdc`).
   - `polybound mcp`: Built-in stdio MCP server exposing `get_architecture_map`, `check_file_placement`, `validate_changes`, and `check_ast_rules`.
 
+## Install
+
+```bash
+brew install paulcedrick/tap/polybound   # macOS and Linux
+npm install --save-dev polybound         # or run it once with `npx polybound check`
+pipx install polybound                   # or `uv tool install polybound`
+cargo install --path crates/polybound-cli  # from a checkout of this repository
+```
+
+Prebuilt binaries cover macOS and Linux (arm64, x64) and Windows (x64).
+
 ## Quick Start
 
 ```bash
-# Build from source
-cargo install --path crates/polybound-cli
-
 # Scaffold a polybound.yaml in your repository
 polybound init
 
