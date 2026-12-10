@@ -1,4 +1,5 @@
 mod diagnostics;
+mod sarif;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ enum OutputFormat {
     Human,
     Agent,
     Json,
+    Sarif,
 }
 
 #[derive(Subcommand)]
@@ -47,9 +49,12 @@ enum Commands {
         /// Restrict reported violations to git-modified / untracked files
         #[arg(long)]
         changed: bool,
-        /// Output format (`agent` is silent on pass and exits 2 with remediation JSON on error)
+        /// Output format (`agent` is silent on pass and exits 2 with remediation JSON on error; `sarif` emits SARIF 2.1.0 for GitHub Code Scanning)
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
+        /// Write check output to a file instead of stdout/stderr (recommended with `--format sarif` in CI)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         /// Ignore any baseline file and report all violations
         #[arg(long)]
         no_baseline: bool,
@@ -112,6 +117,7 @@ fn run() -> Result<ExitCode> {
         Commands::Check {
             changed,
             format,
+            output,
             no_baseline,
             update_baseline,
         } => {
@@ -157,6 +163,14 @@ fn run() -> Result<ExitCode> {
                 },
             )?;
 
+            let output_path = output.map(|p| {
+                if p.is_absolute() {
+                    p
+                } else {
+                    repo_root.join(p)
+                }
+            });
+
             match format {
                 OutputFormat::Agent => {
                     if !report.has_errors() {
@@ -171,11 +185,34 @@ fn run() -> Result<ExitCode> {
                         "elapsedMs": report.elapsed_ms,
                         "violations": report.violations,
                     });
-                    eprintln!("{}", serde_json::to_string_pretty(&payload)?);
+                    let rendered = serde_json::to_string_pretty(&payload)?;
+                    if let Some(path) = output_path {
+                        write_output_file(&path, &rendered)?;
+                    } else {
+                        eprintln!("{rendered}");
+                    }
                     Ok(ExitCode::from(2))
                 }
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    let rendered = serde_json::to_string_pretty(&report)?;
+                    if let Some(path) = output_path {
+                        write_output_file(&path, &rendered)?;
+                    } else {
+                        println!("{rendered}");
+                    }
+                    Ok(if report.has_errors() {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+                OutputFormat::Sarif => {
+                    let rendered = serde_json::to_string_pretty(&sarif::render_sarif(&report))?;
+                    if let Some(path) = output_path {
+                        write_output_file(&path, &rendered)?;
+                    } else {
+                        println!("{rendered}");
+                    }
                     Ok(if report.has_errors() {
                         ExitCode::from(1)
                     } else {
@@ -183,7 +220,12 @@ fn run() -> Result<ExitCode> {
                     })
                 }
                 OutputFormat::Human => {
-                    diagnostics::print_human_report(&repo_root, &report);
+                    if let Some(path) = output_path {
+                        let rendered = diagnostics::render_human_report(&repo_root, &report, false);
+                        write_output_file(&path, &rendered)?;
+                    } else {
+                        diagnostics::print_human_report(&repo_root, &report);
+                    }
                     Ok(if report.has_errors() {
                         ExitCode::from(1)
                     } else {
@@ -253,6 +295,23 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn write_output_file(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory {}", parent.display())
+            })?;
+        }
+    }
+    let mut bytes = content.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes)
+        .with_context(|| format!("failed to write check output to {}", path.display()))?;
+    Ok(())
 }
 
 fn git_changed_files(repo_root: &Path) -> Result<HashSet<String>> {

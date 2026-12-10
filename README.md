@@ -45,6 +45,9 @@ polybound presets --show agent-guardrails
 # Run all boundary, cycle, layout, and AST rules (with miette source frames)
 polybound check
 
+# Emit SARIF 2.1.0 for GitHub Code Scanning
+polybound check --format sarif --output polybound.sarif
+
 # Run in agent hook mode (silent on pass, remediation JSON + exit 2 on failure)
 polybound check --changed --format agent
 
@@ -56,6 +59,26 @@ polybound mcp
 
 # Export a Mermaid architecture graph
 polybound map
+```
+
+## GitHub Actions & Inline PR Annotations (SARIF)
+
+```yaml
+name: Architecture Boundaries
+on: [pull_request, push]
+
+jobs:
+  polybound:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # required for inline PR annotations via Code Scanning
+    steps:
+      - uses: actions/checkout@v4
+      - uses: paulcedrick/polybound@v0
+        with:
+          upload-sarif: true
+          # Set annotations: true for private repos without GitHub Advanced Security
 ```
 
 ## 5-Line Setup with Built-In Presets

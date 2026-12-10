@@ -1,0 +1,196 @@
+name: "Polybound Architecture Check"
+description: "Run polybound architecture boundaries, cycles, layout, and inline AST rules with SARIF Code Scanning PR annotations"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Polybound version to install (e.g. 'v0.1.0', '0.1.0', or 'latest')"
+    required: false
+    default: "latest"
+  args:
+    description: "Arguments passed to polybound (defaults to 'check')"
+    required: false
+    default: "check"
+  config:
+    description: "Path to polybound.yaml relative to working-directory"
+    required: false
+    default: "polybound.yaml"
+  working-directory:
+    description: "Working directory in which to run polybound"
+    required: false
+    default: "."
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 report to GitHub Code Scanning for inline PR annotations (requires security-events: write)"
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Output path for the generated SARIF file relative to working-directory"
+    required: false
+    default: "polybound.sarif"
+  sarif-category:
+    description: "Category name for GitHub Code Scanning SARIF upload"
+    required: false
+    default: "polybound"
+  annotations:
+    description: "Also emit GitHub Actions ::error/::warning workflow annotations from the SARIF report (useful for private repos without GHAS)"
+    required: false
+    default: "false"
+  fail-on-error:
+    description: "Fail the workflow step when polybound reports errors"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to download release artifacts"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF file (when SARIF mode is enabled)"
+    value: ${{ steps.run.outputs.sarif-file }}
+  exit-code:
+    description: "Exit code returned by polybound"
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install polybound binary
+      shell: bash
+      env:
+        POLYBOUND_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)   TARGET="x86_64-unknown-linux-musl";  BIN="polybound" ;;
+          Linux:ARM64) TARGET="aarch64-unknown-linux-musl"; BIN="polybound" ;;
+          macOS:X64)   TARGET="x86_64-apple-darwin";        BIN="polybound" ;;
+          macOS:ARM64) TARGET="aarch64-apple-darwin";       BIN="polybound" ;;
+          Windows:X64) TARGET="x86_64-pc-windows-msvc";     BIN="polybound.exe" ;;
+          *)
+            echo "::error::Unsupported runner platform: ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+
+        ARCHIVE="polybound-${TARGET}.tar.gz"
+        if [[ "${POLYBOUND_VERSION}" == "latest" ]]; then
+          BASE_URL="https://github.com/paulcedrick/polybound/releases/latest/download"
+        else
+          TAG="${POLYBOUND_VERSION#v}"
+          BASE_URL="https://github.com/paulcedrick/polybound/releases/download/v${TAG}"
+        fi
+
+        INSTALL_DIR="${RUNNER_TEMP}/polybound-bin"
+        WORK_DIR="${RUNNER_TEMP}/polybound-dl"
+        mkdir -p "${INSTALL_DIR}" "${WORK_DIR}"
+
+        AUTH_HEADER=()
+        if [[ -n "${GH_TOKEN}" ]]; then
+          AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        echo "Downloading ${BASE_URL}/${ARCHIVE}..."
+        curl -fsSL "${AUTH_HEADER[@]}" -o "${WORK_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+        curl -fsSL "${AUTH_HEADER[@]}" -o "${WORK_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+
+        (
+          cd "${WORK_DIR}"
+          grep -E "[[:space:]]\*?${ARCHIVE}$" SHA256SUMS > "${ARCHIVE}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum --check --strict "${ARCHIVE}.sha256"
+          elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 -c "${ARCHIVE}.sha256"
+          else
+            echo "::error::Neither sha256sum nor shasum is available to verify ${ARCHIVE}"
+            exit 1
+          fi
+        )
+
+        tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}"
+        cp "${WORK_DIR}/polybound-${TARGET}/${BIN}" "${INSTALL_DIR}/${BIN}"
+        if [[ "${BIN}" == "polybound" ]]; then
+          chmod +x "${INSTALL_DIR}/${BIN}"
+        fi
+
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run polybound
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        POLYBOUND_ARGS: ${{ inputs.args }}
+        POLYBOUND_CONFIG: ${{ inputs.config }}
+        UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        EMIT_ANNOTATIONS: ${{ inputs.annotations }}
+      run: |
+        set -uo pipefail
+
+        read -r -a ARG_ARRAY <<< "${POLYBOUND_ARGS}"
+
+        if [[ "${UPLOAD_SARIF}" == "true" || "${EMIT_ANNOTATIONS}" == "true" ]]; then
+          # Capture exit code so SARIF upload and annotations still run when violations exist.
+          set +e
+          polybound --config "${POLYBOUND_CONFIG}" "${ARG_ARRAY[@]}" --format sarif --output "${SARIF_FILE}"
+          EXIT_CODE=$?
+          set -e
+
+          # Print human-readable diagnostics to the job log as well.
+          set +e
+          polybound --config "${POLYBOUND_CONFIG}" "${ARG_ARRAY[@]}" --format human
+          set -e
+
+          echo "sarif-file=${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+
+          if [[ "${EMIT_ANNOTATIONS}" == "true" && -f "${SARIF_FILE}" ]]; then
+            node - "${SARIF_FILE}" <<'JS'
+        const fs = require("node:fs");
+        const sarif = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+        const esc = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+        for (const run of sarif.runs ?? []) {
+          for (const res of run.results ?? []) {
+            const level = res.level === "warning" ? "warning" : "error";
+            const ruleId = res.ruleId || "polybound";
+            const msg = esc(res.message?.text ?? "");
+            const phys = res.locations?.[0]?.physicalLocation ?? {};
+            const uri = phys.artifactLocation?.uri ?? "";
+            const line = phys.region?.startLine ?? 1;
+            const col = phys.region?.startColumn;
+            const props = [`file=${uri}`, `line=${line}`, `title=${ruleId}`];
+            if (col) props.push(`col=${col}`);
+            console.log(`::${level} ${props.join(",")}::${msg}`);
+          }
+        }
+        JS
+          fi
+        else
+          set +e
+          polybound --config "${POLYBOUND_CONFIG}" "${ARG_ARRAY[@]}"
+          EXIT_CODE=$?
+          set -e
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && steps.run.outputs.sarif-file != ''
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      with:
+        sarif_file: ${{ inputs.working-directory }}/${{ steps.run.outputs.sarif-file }}
+        category: ${{ inputs.sarif-category }}
+
+    - name: Enforce polybound exit code
+      if: inputs.fail-on-error == 'true'
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+      run: |
+        if [[ "${EXIT_CODE}" != "0" ]]; then
+          exit "${EXIT_CODE}"
+        fi
