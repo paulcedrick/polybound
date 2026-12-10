@@ -1,0 +1,201 @@
+# To release: bump `version` in Cargo.toml (and the polybound-* entries under
+# [workspace.dependencies]), merge, then push a matching tag, e.g. `v0.1.0`.
+#
+# On a tag this builds every target, creates the GitHub Release, updates the
+# Homebrew tap, and starts publish-npm.yml and publish-pypi.yml.
+# On anything else it is a dry run: it builds and tests the packages only.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag must match the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-26 }
+          - { target: x86_64-apple-darwin, runner: macos-26-intel }
+          # musl links libc statically, so one binary runs on every distribution.
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Install the musl C compiler for tree-sitter
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Link the Windows C runtime statically
+        if: contains(matrix.target, 'windows')
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --package polybound-cli --target ${{ matrix.target }}
+      - name: Run the built binary
+        run: |
+          target/${{ matrix.target }}/release/polybound --version
+          target/${{ matrix.target }}/release/polybound check
+      - name: Archive
+        run: |
+          staging="polybound-${{ matrix.target }}"
+          mkdir -p "$staging" dist
+          cp target/${{ matrix.target }}/release/polybound${{ contains(matrix.target, 'windows') && '.exe' || '' }} README.md LICENSE "$staging/"
+          tar -czf "dist/$staging.tar.gz" "$staging"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: Checksums and package tests
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+      - name: Build and test the npm packages
+        run: |
+          node packaging/npm/build.mjs dist npm-dist
+          packaging/npm/smoke-test.sh npm-dist
+      - name: Render the Homebrew formula
+        run: |
+          node packaging/homebrew/render.mjs dist/SHA256SUMS > dist/polybound.rb
+          ruby -c dist/polybound.rb
+          cat dist/polybound.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+              --verify-tag --generate-notes --prerelease="$PRERELEASE"
+          fi
+
+  homebrew:
+    name: Update Homebrew tap
+    # Homebrew has one version per formula, so pre-releases are left out.
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit the formula
+        working-directory: tap
+        run: |
+          mkdir -p Formula
+          cp ../dist/polybound.rb Formula/polybound.rb
+          git add Formula/polybound.rb
+          if git diff --cached --quiet; then
+            echo "Formula is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "polybound ${GITHUB_REF_NAME#v}"
+          git push
+
+  publish:
+    name: Start npm and PyPI publishing
+    if: github.ref_type == 'tag'
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # npm and PyPI trust a publisher by its top-level workflow filename, so these
+      # are started as their own runs instead of being called as reusable workflows.
+      - name: Dispatch on the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run publish-npm.yml --ref "$GITHUB_REF_NAME"
+          gh workflow run publish-pypi.yml --ref "$GITHUB_REF_NAME"

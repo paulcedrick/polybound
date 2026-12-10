@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "polybound"
+description = "Polyglot architecture boundaries, inline AST rules, and AI agent unification (CLI + MCP)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["architecture", "linter", "boundaries", "tree-sitter", "mcp"]
+dynamic = ["version"] # read from Cargo.toml
+
+[project.urls]
+Repository = "https://github.com/paulcedrick/polybound"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/polybound-cli/Cargo.toml"
+strip = true

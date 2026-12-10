@@ -1,0 +1,53 @@
+# Publishes the binaries from an existing GitHub Release to npm. release.yml starts
+# this on the release tag. To retry: `gh workflow run publish-npm.yml --ref v0.1.0`.
+# Versions already on npm are skipped, so a retry is safe.
+name: Publish to npm
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+
+jobs:
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # signs provenance, and authenticates once Trusted Publishing is set up
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Download and verify the release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --dir dist
+          cd dist && sha256sum --check --strict SHA256SUMS
+      - name: Build and test the packages
+        run: |
+          node packaging/npm/build.mjs dist npm-dist
+          packaging/npm/smoke-test.sh npm-dist
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ contains(github.ref_name, '-') && 'next' || 'latest' }}
+        run: |
+          # publish-order.txt lists the platform packages before `polybound`, which needs them.
+          while read -r spec tarball; do
+            if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then
+              echo "$spec is already published, skipping"
+              continue
+            fi
+            npm publish "./npm-dist/$tarball" --access public --provenance --tag "$DIST_TAG" </dev/null
+          done < npm-dist/publish-order.txt
