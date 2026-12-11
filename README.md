@@ -13,13 +13,15 @@
   - Circular dependency detection (`petgraph` Tarjan SCC)
   - Filesystem naming/layout rules (`PascalCase`, `camelCase`, `snake_case`, `kebab-case`, or custom regex)
   - Baseline ratcheting (`.polybound-baseline.json`) to quarantine legacy debt while blocking new violations
-- **Element-scoped inline AST rules**: Write structural rules using ergonomic code patterns with metavariables (`$EXPR.unwrap()`, `console.$METHOD($$$ARGS)`) **or** raw Tree-sitter S-expression queries — scoped to specific architectural layers, with relational & boolean combinators (`has`, `notHas`, `all`, `any`, `not`, `inside`, `notInside`, `stopBy`, `kind`, `regex`, `where`, `notWhere`) and `$VAR` capture interpolation, evaluated in a single pass on the exact same parse tree.
+- **Element-scoped inline AST rules & autofixes**: Write structural rules using ergonomic code patterns with metavariables (`$EXPR.unwrap()`, `console.$METHOD($$$ARGS)`) **or** raw Tree-sitter S-expression queries — scoped to specific architectural layers, with relational & boolean combinators (`has`, `notHas`, `all`, `any`, `not`, `inside`, `notInside`, `stopBy`, `kind`, `regex`, `where`, `notWhere`), `$VAR`/`$$$ARGS` capture interpolation, and optional `fix:` rewrite templates applied safely via `polybound check --fix` (with `--dry-run` preview).
+- **Auditable inline suppressions**: Suppress one-off AST, boundary, or encapsulation violations inline with a mandatory reason (`// polybound-ignore <rule> -- <reason>` for TS/JS/Go/Rust, `# polybound-ignore <rule> -- <reason>` for Python) on the same or immediately preceding line; reasonless or malformed suppressions are flagged as `suppression/invalid` and never suppress violations.
 - **Built-in rule packs & `extends`**: Start in 5 lines of YAML with `extends: ["preset:hexagonal", "preset:agent-guardrails"]` (plus `preset:layered` and relative local YAML inheritance), and customize or disable individual preset rules by `id`.
-- **Compiler-grade source-frame diagnostics (`miette`)**: `--format human` underlines exact offending spans with surrounding source context, remediation guidance, and ADR links (clamping tall multi-line AST matches to their opening signature).
+- **Compiler-grade source-frame diagnostics (`miette`)**: `--format human` underlines exact offending spans with surrounding source context, remediation guidance, autofix hints, and ADR links (clamping tall multi-line AST matches to their opening signature).
 - **Built for AI coding agents**:
-  - `--format agent`: **Silent on pass** (0 tokens wasted, exit `0`); structured remediation JSON with ADR links and exit code `2` on failure for blocking `PostToolUse` / `Stop` hooks.
+  - `--format agent`: **Silent on pass** (0 tokens wasted, exit `0`); structured remediation JSON with `suggestedFix` byte replacements, ADR links, and exit code `2` on failure for blocking `PostToolUse` / `Stop` hooks.
+  - `polybound explain <path>`: Inspect which element layer, `allowMatrix` targets, `entryPoints`, `layout` rules, and applicable `astRules` (including inherited preset rules) apply to any file path.
   - `polybound sync`: Auto-syncs a live architecture summary into `AGENTS.md`, Claude Code hooks (`.claude/settings.json`), and Cursor rules (`.cursor/rules/polybound.mdc`).
-  - `polybound mcp`: Built-in stdio MCP server exposing `get_architecture_map`, `check_file_placement`, `validate_changes`, and `check_ast_rules`.
+  - `polybound mcp`: Built-in stdio MCP server exposing `get_architecture_map`, `check_file_placement`, `validate_changes`, and `check_ast_rules` (including structured `suggestedFix` suggestions).
 
 ## Install
 
@@ -45,6 +47,14 @@ polybound presets --show agent-guardrails
 # Run all boundary, cycle, layout, and AST rules (with miette source frames)
 polybound check
 
+# Preview or apply AST autofixes (`fix:` templates) safely in-place
+polybound check --fix --dry-run
+polybound check --fix
+
+# Explain which layer, allowMatrix targets, entrypoints, layout, and AST rules apply to a path
+polybound explain packages/domain/orders/createOrder.ts
+polybound explain packages/domain/orders/createOrder.ts --json
+
 # Emit SARIF 2.1.0 for GitHub Code Scanning
 polybound check --format sarif --output polybound.sarif
 
@@ -60,6 +70,27 @@ polybound mcp
 # Export a Mermaid architecture graph
 polybound map
 ```
+
+## Inline Suppressions (Mandatory Reason)
+
+When an intentional architectural exception is needed without bloating `.polybound-baseline.json`, add a language-native inline suppression comment on the **same line** or **immediately preceding line** with a mandatory `-- <reason>`:
+
+```ts
+// TypeScript / JavaScript / Go / Rust
+// polybound-ignore boundaries/allow-matrix -- temporary adapter bridge (ADR-014)
+import { legacyDb } from '@acme/infra/db';
+
+console.log(banner); // polybound-ignore ast/no-console-log-in-core -- CLI startup banner
+```
+
+```python
+# Python
+# polybound-ignore boundaries/encapsulate-internals -- compatibility shim during v2 migration
+from services.auth._internal.tokens import decode_legacy
+```
+
+- Works for AST rules (`ast/<id>` or shorthand `<id>`) and import boundary/encapsulation rules (`boundaries/allow-matrix`, `boundaries/encapsulate-internals`).
+- Reasonless or malformed directives (e.g. `// polybound-ignore ast/no-eval` without `-- <reason>`) **do not suppress** the violation and emit a `suppression/invalid` error so escape hatches stay auditable.
 
 ## GitHub Actions & Inline PR Annotations (SARIF)
 
@@ -143,6 +174,7 @@ astRules:
     pattern: "console.$METHOD($$$ARGS)"
     where:
       METHOD: "^(log|debug)$"
+    fix: "logger.$METHOD($$$ARGS)"
     message: "Do not use console.$METHOD() in core layers"
     remediation: "Inject the structured Logger interface instead."
 
@@ -182,12 +214,12 @@ sync:
 
 ```text
 crates/
-├── polybound-spec     # YAML config schema, presets/extends resolver, glob classifier, baseline & violation types
-├── polybound-extract  # Tree-sitter import extractor, manifest resolvers, single-pass relational AST engine
+├── polybound-spec     # YAML config schema, presets/extends resolver, glob classifier, explain, baseline & violation types
+├── polybound-extract  # Tree-sitter import extractor, inline suppressions, manifest resolvers, single-pass relational AST + autofix engine
 ├── polybound-graph    # Parallel walker, petgraph matrix/encapsulation/cycle/layout evaluator
 ├── polybound-sync     # AGENTS.md + Claude Code & Cursor hook/rule generator
 ├── polybound-mcp      # Zero-overhead JSON-RPC 2.0 stdio MCP server
-└── polybound-cli      # CLI entrypoint (`check`, `sync`, `mcp`, `init`, `map`, `presets`) + miette diagnostics
+└── polybound-cli      # CLI entrypoint (`check --fix`, `explain`, `sync`, `mcp`, `init`, `map`, `presets`) + miette diagnostics
 ```
 
 ## License
