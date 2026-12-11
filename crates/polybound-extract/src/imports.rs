@@ -1,7 +1,9 @@
 use polybound_spec::Language;
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExtractedImport {
     pub specifier: String,
     pub line: usize,

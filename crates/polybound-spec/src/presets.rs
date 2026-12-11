@@ -123,28 +123,34 @@ struct RawPolyboundSpec {
 }
 
 pub(crate) fn load_and_resolve_path(path: &Path) -> Result<PolyboundSpec> {
-    let canonical_key = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    let (spec, _) = load_and_resolve_path_with_sources(path)?;
+    Ok(spec)
+}
+
+pub(crate) fn load_and_resolve_path_with_sources(
+    path: &Path,
+) -> Result<(PolyboundSpec, Vec<std::path::PathBuf>)> {
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canonical_key = canonical_path.to_string_lossy().to_string();
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config at {}", path.display()))?;
     let raw: RawPolyboundSpec = serde_yaml::from_str(&content)
         .with_context(|| format!("failed to parse YAML in {}", path.display()))?;
 
     let mut stack = vec![canonical_key];
-    let merged = resolve_raw(raw, path.parent(), &mut stack)?;
+    let mut sources = vec![canonical_path];
+    let merged = resolve_raw(raw, path.parent(), &mut stack, &mut sources)?;
     let spec = materialize(merged)?;
     spec.validate()?;
-    Ok(spec)
+    Ok((spec, sources))
 }
 
 pub(crate) fn load_and_resolve_str(yaml: &str) -> Result<PolyboundSpec> {
     let raw: RawPolyboundSpec =
         serde_yaml::from_str(yaml).context("failed to parse polybound YAML")?;
     let mut stack = vec!["<inline>".to_string()];
-    let merged = resolve_raw(raw, None, &mut stack)?;
+    let mut sources = Vec::new();
+    let merged = resolve_raw(raw, None, &mut stack, &mut sources)?;
     let spec = materialize(merged)?;
     spec.validate()?;
     Ok(spec)
@@ -154,6 +160,7 @@ fn resolve_raw(
     raw: RawPolyboundSpec,
     base_dir: Option<&Path>,
     stack: &mut Vec<String>,
+    sources: &mut Vec<std::path::PathBuf>,
 ) -> Result<RawPolyboundSpec> {
     let declared_extends = raw.extends.clone();
     let mut acc = RawPolyboundSpec::default();
@@ -183,11 +190,8 @@ fn resolve_raw(
                 );
             };
             let target = dir.join(entry);
-            let key = target
-                .canonicalize()
-                .unwrap_or_else(|_| target.clone())
-                .to_string_lossy()
-                .to_string();
+            let canonical_target = target.canonicalize().unwrap_or_else(|_| target.clone());
+            let key = canonical_target.to_string_lossy().to_string();
             let content = std::fs::read_to_string(&target).with_context(|| {
                 format!(
                     "failed to read extended config '{}' (resolved to {})",
@@ -197,6 +201,9 @@ fn resolve_raw(
             })?;
             let parsed: RawPolyboundSpec = serde_yaml::from_str(&content)
                 .with_context(|| format!("failed to parse extended YAML '{}'", target.display()))?;
+            if !sources.contains(&canonical_target) {
+                sources.push(canonical_target);
+            }
             (parsed, target.parent().map(Path::to_path_buf), key)
         };
 
@@ -208,7 +215,7 @@ fn resolve_raw(
         }
 
         stack.push(visit_key);
-        let resolved_parent = resolve_raw(parent_raw, parent_dir.as_deref(), stack)?;
+        let resolved_parent = resolve_raw(parent_raw, parent_dir.as_deref(), stack, sources)?;
         stack.pop();
 
         merge_into(&mut acc, resolved_parent);

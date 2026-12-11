@@ -46,4 +46,6 @@ tree-sitter-python = "0.23"
 tree-sitter-go = "0.23"
 tree-sitter-rust = "0.23"
 miette = { version = "7", features = ["fancy"] }
+blake3 = { version = "1.8", features = ["pure"] }
+notify = "8"
 tempfile = "3.14"

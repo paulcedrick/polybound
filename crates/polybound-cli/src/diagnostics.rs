@@ -208,7 +208,23 @@ pub fn format_violation(v: &Violation, source_text: Option<Arc<String>>, color: 
     out
 }
 
-pub fn render_human_report(repo_root: &Path, report: &CheckReport, color: bool) -> String {
+fn format_cache_line(report: &CheckReport) -> String {
+    if report.cache.enabled {
+        format!(
+            "  cache: {} hit(s) ({} stat, {} hash), {} miss(es)\n",
+            report.cache.hits, report.cache.stat_hits, report.cache.hash_hits, report.cache.misses
+        )
+    } else {
+        "  cache: disabled (--no-cache)\n".to_string()
+    }
+}
+
+pub fn render_human_report(
+    repo_root: &Path,
+    report: &CheckReport,
+    color: bool,
+    verbose: bool,
+) -> String {
     use std::fmt::Write;
 
     let mut out = String::new();
@@ -223,6 +239,9 @@ pub fn render_human_report(repo_root: &Path, report: &CheckReport, color: bool) 
             "✓ polybound passed ({} files, {} edges checked{} in {}ms)",
             report.files_scanned, report.edges_checked, suppressed, report.elapsed_ms
         );
+        if verbose {
+            out.push_str(&format_cache_line(report));
+        }
         return out;
     }
 
@@ -245,11 +264,14 @@ pub fn render_human_report(repo_root: &Path, report: &CheckReport, color: bool) 
         report.files_scanned,
         report.elapsed_ms
     );
+    if verbose {
+        out.push_str(&format_cache_line(report));
+    }
     out
 }
 
-pub fn print_human_report(repo_root: &Path, report: &CheckReport) {
-    let rendered = render_human_report(repo_root, report, should_use_color());
+pub fn print_human_report(repo_root: &Path, report: &CheckReport, verbose: bool) {
+    let rendered = render_human_report(repo_root, report, should_use_color(), verbose);
     if report.violations.is_empty() {
         print!("{rendered}");
     } else {
@@ -350,5 +372,30 @@ mod tests {
         assert!(rendered.contains("boundaries/no-cycles"));
         assert!(rendered.contains("services/orders/orders.go"));
         assert!(rendered.contains("Break the cycle."));
+    }
+
+    #[test]
+    fn renders_verbose_cache_stats_when_enabled() {
+        let report = CheckReport {
+            files_scanned: 12,
+            edges_checked: 30,
+            suppressed_by_baseline: 0,
+            elapsed_ms: 4,
+            cache: polybound_graph::CacheStats {
+                enabled: true,
+                hits: 10,
+                stat_hits: 8,
+                hash_hits: 2,
+                misses: 2,
+            },
+            violations: vec![],
+            element_edges: vec![],
+        };
+
+        let quiet = render_human_report(Path::new("."), &report, false, false);
+        assert!(!quiet.contains("cache:"));
+
+        let verbose = render_human_report(Path::new("."), &report, false, true);
+        assert!(verbose.contains("cache: 10 hit(s) (8 stat, 2 hash), 2 miss(es)"));
     }
 }

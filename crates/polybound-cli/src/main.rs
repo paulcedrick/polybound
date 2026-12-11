@@ -1,5 +1,6 @@
 mod diagnostics;
 mod sarif;
+mod watch;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     Human,
     Agent,
     Json,
@@ -61,6 +62,18 @@ enum Commands {
         /// Snapshot current violations into the baseline file (.polybound-baseline.json)
         #[arg(long)]
         update_baseline: bool,
+        /// Disable reading and writing the persistent analysis disk cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Override directory for the persistent analysis disk cache (defaults to `.git/polybound-cache.json`)
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Show detailed execution telemetry including cache hit/miss statistics
+        #[arg(short, long)]
+        verbose: bool,
+        /// Watch source and config files and incrementally re-run checks on save
+        #[arg(short, long)]
+        watch: bool,
     },
     /// Sync AGENTS.md, Claude Code hooks, Cursor rules, and pre-commit hooks from polybound.yaml
     Sync {
@@ -120,7 +133,40 @@ fn run() -> Result<ExitCode> {
             output,
             no_baseline,
             update_baseline,
+            no_cache,
+            cache_dir,
+            verbose,
+            watch: watch_mode,
         } => {
+            let resolved_cache_dir = cache_dir.map(|p| {
+                if p.is_absolute() {
+                    p
+                } else {
+                    repo_root.join(p)
+                }
+            });
+
+            if watch_mode {
+                if update_baseline {
+                    bail!("--watch cannot be combined with --update-baseline");
+                }
+                if output.is_some() {
+                    bail!("--watch cannot be combined with --output");
+                }
+                watch::run_watch(&watch::WatchConfig {
+                    repo_root,
+                    config_path,
+                    format,
+                    changed,
+                    no_baseline,
+                    no_cache,
+                    cache_dir: resolved_cache_dir,
+                    verbose,
+                    debounce_ms: 50,
+                })?;
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let spec = PolyboundSpec::load(&config_path)?;
             let only_files = if changed {
                 Some(git_changed_files(&repo_root)?)
@@ -136,6 +182,8 @@ fn run() -> Result<ExitCode> {
                         only_files: None,
                         apply_baseline: false,
                         baseline_path: None,
+                        no_cache,
+                        cache_dir: resolved_cache_dir,
                     },
                 )?;
                 let baseline_path = spec
@@ -160,6 +208,8 @@ fn run() -> Result<ExitCode> {
                     only_files,
                     apply_baseline: !no_baseline,
                     baseline_path: None,
+                    no_cache,
+                    cache_dir: resolved_cache_dir,
                 },
             )?;
 
@@ -221,10 +271,11 @@ fn run() -> Result<ExitCode> {
                 }
                 OutputFormat::Human => {
                     if let Some(path) = output_path {
-                        let rendered = diagnostics::render_human_report(&repo_root, &report, false);
+                        let rendered =
+                            diagnostics::render_human_report(&repo_root, &report, false, verbose);
                         write_output_file(&path, &rendered)?;
                     } else {
-                        diagnostics::print_human_report(&repo_root, &report);
+                        diagnostics::print_human_report(&repo_root, &report, verbose);
                     }
                     Ok(if report.has_errors() {
                         ExitCode::from(1)
@@ -314,7 +365,7 @@ fn write_output_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn git_changed_files(repo_root: &Path) -> Result<HashSet<String>> {
+pub(crate) fn git_changed_files(repo_root: &Path) -> Result<HashSet<String>> {
     let output = Command::new("git")
         .args(["status", "--porcelain", "-uall"])
         .current_dir(repo_root)

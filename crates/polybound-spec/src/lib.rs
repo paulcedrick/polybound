@@ -452,8 +452,21 @@ impl PolyboundSpec {
         presets::load_and_resolve_path(path)
     }
 
+    /// Load and resolve `extends`, returning both the materialized spec and all local
+    /// YAML config file paths that contributed to it (root config + extended files).
+    pub fn load_with_sources(path: &Path) -> Result<(Self, Vec<std::path::PathBuf>)> {
+        presets::load_and_resolve_path_with_sources(path)
+    }
+
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
         presets::load_and_resolve_str(yaml)
+    }
+
+    /// Deterministic BLAKE3 hex fingerprint over the fully resolved specification
+    /// (including all merged `extends` presets and local YAML files).
+    pub fn fingerprint(&self) -> String {
+        let canonical = serde_json::to_vec(self).unwrap_or_default();
+        blake3::hash(&canonical).to_hex().to_string()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -584,7 +597,7 @@ pub enum ViolationKind {
     AstRule,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Violation {
     pub rule: String,
@@ -665,5 +678,63 @@ allowMatrix:
 "#;
         let err = PolyboundSpec::from_yaml_str(yaml).unwrap_err();
         assert!(err.to_string().contains("unknown target element 'ghost'"));
+    }
+
+    #[test]
+    fn fingerprint_is_deterministic_and_sensitive_to_spec_and_extends_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.yaml");
+        let cfg_path = dir.path().join("polybound.yaml");
+
+        std::fs::write(
+            &base_path,
+            r#"
+version: 1
+astRules:
+  - id: no-dbg
+    languages: [rust]
+    pattern: "dbg!($$$ARGS)"
+    message: "No dbg!"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &cfg_path,
+            r#"
+version: 1
+extends: ["./base.yaml"]
+elements:
+  - type: core
+    patterns: ["src/**"]
+allowMatrix:
+  core: []
+"#,
+        )
+        .unwrap();
+
+        let (spec1, sources) = PolyboundSpec::load_with_sources(&cfg_path).unwrap();
+        assert_eq!(sources.len(), 2);
+        let fp1 = spec1.fingerprint();
+
+        let spec2 = PolyboundSpec::load(&cfg_path).unwrap();
+        assert_eq!(fp1, spec2.fingerprint());
+
+        // Modifying the extended file must change the resolved spec fingerprint
+        std::fs::write(
+            &base_path,
+            r#"
+version: 1
+astRules:
+  - id: no-dbg
+    languages: [rust]
+    pattern: "dbg!($$$ARGS)"
+    severity: warning
+    message: "No dbg!"
+"#,
+        )
+        .unwrap();
+        let spec3 = PolyboundSpec::load(&cfg_path).unwrap();
+        assert_ne!(fp1, spec3.fingerprint());
     }
 }
