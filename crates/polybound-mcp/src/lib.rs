@@ -173,7 +173,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_ast_rules",
-            "description": "Run polybound inline AST rules against an in-memory code snippet for a given target file path before writing it to disk.",
+            "description": "Run polybound inline AST rules (including inline suppression validation and structured autofix suggestions) against an in-memory code snippet for a given target file path before writing it to disk.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "code"],
@@ -207,8 +207,17 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, config_path: &Path)
                 let ast_rules: Vec<_> = spec
                     .ast_rules
                     .iter()
-                    .filter(|r| r.elements.is_empty() || r.elements.iter().any(|e| e == elem_filter))
-                    .map(|r| json!({ "id": r.id, "message": r.message, "remediation": r.remediation }))
+                    .filter(|r| {
+                        r.elements.is_empty() || r.elements.iter().any(|e| e == elem_filter)
+                    })
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "message": r.message,
+                            "remediation": r.remediation,
+                            "fix": r.fix
+                        })
+                    })
                     .collect();
                 Ok(json!({
                     "element": elem,
@@ -227,6 +236,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, config_path: &Path)
                         "elements": r.elements,
                         "message": r.message,
                         "remediation": r.remediation,
+                        "fix": r.fix,
                         "adr": r.adr
                     })).collect::<Vec<_>>()
                 }))
@@ -282,11 +292,19 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, config_path: &Path)
             let element = classifier.classify(path);
             let ast_engine = CompiledAstEngine::compile(&spec)?;
             let analysis = analyze_file(path, lang, element, code, &ast_engine)?;
+            let mut violations = analysis.ast_violations;
+            violations.extend(analysis.suppressions.invalid_violations);
+            let fixable_count = violations
+                .iter()
+                .filter(|v| v.suggested_fix.is_some())
+                .count();
             Ok(json!({
                 "path": path,
                 "element": element,
-                "verdict": if analysis.ast_violations.is_empty() { "ALLOW" } else { "DENY" },
-                "violations": analysis.ast_violations
+                "verdict": if violations.is_empty() { "ALLOW" } else { "DENY" },
+                "suppressedByComment": analysis.suppressed_ast_count,
+                "fixableCount": fixable_count,
+                "violations": violations
             }))
         }
         other => anyhow::bail!("unknown MCP tool '{other}'"),
@@ -340,5 +358,83 @@ mod tests {
         let text = ast_call["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"verdict\": \"DENY\""));
         assert!(text.contains("ast/no-console-log-in-core"));
+    }
+
+    #[test]
+    fn check_ast_rules_exposes_suggested_fix_and_respects_inline_suppressions() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("polybound.yaml");
+        std::fs::write(
+            &cfg,
+            r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["packages/domain/**"]
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.$METHOD($$$ARGS)"
+    where:
+      METHOD: "^(log|debug)$"
+    fix: "logger.$METHOD($$$ARGS)"
+    message: "Use logger.$METHOD instead"
+"#,
+        )
+        .unwrap();
+
+        let fix_call = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_ast_rules",
+                    "arguments": {
+                        "path": "packages/domain/order.ts",
+                        "code": "console.log('order', id);"
+                    }
+                }
+            }),
+            dir.path(),
+            &cfg,
+        )
+        .unwrap();
+        let payload: Value =
+            serde_json::from_str(fix_call["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["verdict"], "DENY");
+        assert_eq!(payload["fixableCount"], 1);
+        assert_eq!(
+            payload["violations"][0]["suggestedFix"]["replacement"],
+            "logger.log('order', id)"
+        );
+
+        let suppressed_call = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_ast_rules",
+                    "arguments": {
+                        "path": "packages/domain/order.ts",
+                        "code": "// polybound-ignore no-console-log -- startup probe\nconsole.log('ok');\n"
+                    }
+                }
+            }),
+            dir.path(),
+            &cfg,
+        )
+        .unwrap();
+        let sup_payload: Value = serde_json::from_str(
+            suppressed_call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sup_payload["verdict"], "ALLOW");
+        assert_eq!(sup_payload["suppressedByComment"], 1);
     }
 }

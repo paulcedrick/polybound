@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use polybound_spec::{
-    AncestorFilter, AstMatcher, AstRuleSpec, Language, PolyboundSpec, Severity, StopBy, Violation,
-    ViolationKind,
+    AncestorFilter, AstMatcher, AstRuleSpec, Language, PolyboundSpec, Severity, StopBy,
+    SuggestedFix, Violation, ViolationKind,
 };
 use regex::Regex;
 use streaming_iterator::StreamingIterator;
@@ -533,17 +534,7 @@ fn search_descendants(
 }
 
 fn compile_rule(spec: &AstRuleSpec, default_langs: &[Language]) -> Result<CompiledAstRule> {
-    let target_langs: Vec<Language> = if spec.languages.is_empty() {
-        let mut inferred = Vec::new();
-        spec.matcher.collect_query_languages(&mut inferred);
-        if !inferred.is_empty() {
-            inferred
-        } else {
-            default_langs.to_vec()
-        }
-    } else {
-        spec.languages.clone()
-    };
+    let target_langs = spec.effective_languages(default_langs);
 
     let paths = build_optional_globset(&spec.paths, &spec.id)?;
     let not_paths = build_optional_globset(&spec.not_paths, &spec.id)?;
@@ -731,18 +722,23 @@ fn interpolate_captures(template: &str, captures: &HashMap<String, String>) -> S
     if captures.is_empty() || !template.contains('$') {
         return template.to_string();
     }
-    let mut keys: Vec<&String> = captures.keys().collect();
-    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-    let mut out = template.to_string();
-    for key in keys {
-        if let Some(val) = captures.get(key) {
-            let token = format!("${key}");
-            if out.contains(&token) {
-                out = out.replace(&token, val);
-            }
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"\$\$\$([A-Za-z0-9_]+)|\$([A-Za-z0-9_]+)").expect("valid metavar regex")
+    });
+    re.replace_all(template, |caps: &regex::Captures<'_>| {
+        let name = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if let Some(val) = captures.get(name) {
+            val.clone()
+        } else {
+            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
         }
-    }
-    out
+    })
+    .into_owned()
 }
 
 fn build_violation(
@@ -753,6 +749,13 @@ fn build_violation(
     captures: &HashMap<String, String>,
 ) -> Violation {
     let pos = node.start_position();
+    let byte_start = node.start_byte();
+    let byte_end = node.end_byte();
+    let suggested_fix = rule.spec.fix.as_deref().map(|tpl| SuggestedFix {
+        byte_start,
+        byte_end,
+        replacement: interpolate_captures(tpl, captures),
+    });
     Violation {
         rule: format!("ast/{}", rule.spec.id),
         kind: ViolationKind::AstRule,
@@ -764,8 +767,8 @@ fn build_violation(
         file: rel_path.to_string(),
         line: Some(pos.row + 1),
         column: Some(pos.column + 1),
-        byte_start: Some(node.start_byte()),
-        byte_end: Some(node.end_byte()),
+        byte_start: Some(byte_start),
+        byte_end: Some(byte_end),
         from_element: element.map(ToString::to_string),
         to_element: None,
         import_specifier: None,
@@ -777,6 +780,7 @@ fn build_violation(
             .as_deref()
             .map(|r| interpolate_captures(r, captures)),
         adr: rule.spec.adr.clone(),
+        suggested_fix,
     }
 }
 
@@ -1036,11 +1040,15 @@ fn match_child_slices(
         for split in 0..=c_children.len() {
             let mut snapshot = captures.clone();
             if multi_name != "_" {
-                let joined = c_children[..split]
-                    .iter()
-                    .filter_map(|n| n.utf8_text(src).ok())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let joined = if split == 0 {
+                    String::new()
+                } else {
+                    let start = c_children[0].start_byte();
+                    let end = c_children[split - 1].end_byte();
+                    std::str::from_utf8(&src[start..end])
+                        .unwrap_or("")
+                        .to_string()
+                };
                 snapshot.insert(multi_name.to_string(), joined);
             }
             if match_child_slices(
@@ -1424,5 +1432,105 @@ extends: ["preset:hexagonal", "preset:agent-guardrails"]
         )
         .unwrap();
         assert!(py_ok.ast_violations.is_empty());
+    }
+
+    #[test]
+    fn emits_suggested_fix_with_single_and_variadic_metavar_interpolation() {
+        let yaml = r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["src/**"]
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.$METHOD($$$ARGS)"
+    where:
+      METHOD: "^(log|debug)$"
+    fix: "logger.$METHOD($$$ARGS)"
+    message: "Use logger.$METHOD instead"
+  - id: no-println
+    languages: [rust]
+    elements: [domain]
+    pattern: "println!($$$ARGS)"
+    fix: "eprintln!($$$ARGS)"
+    message: "Use eprintln! instead"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        let ts_src = "console.log('order', id);";
+        let ts_res = analyze_file(
+            "src/a.ts",
+            Language::TypeScript,
+            Some("domain"),
+            ts_src,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(ts_res.ast_violations.len(), 1);
+        let fix = ts_res.ast_violations[0]
+            .suggested_fix
+            .as_ref()
+            .expect("expected suggested_fix");
+        assert_eq!(
+            &ts_src[fix.byte_start..fix.byte_end],
+            "console.log('order', id)"
+        );
+        assert_eq!(fix.replacement, "logger.log('order', id)");
+
+        let rs_src = "fn main() { println!(\"val={}\", x); }";
+        let rs_res =
+            analyze_file("src/a.rs", Language::Rust, Some("domain"), rs_src, &engine).unwrap();
+        assert_eq!(rs_res.ast_violations.len(), 1);
+        let rfix = rs_res.ast_violations[0]
+            .suggested_fix
+            .as_ref()
+            .expect("expected rust suggested_fix");
+        assert_eq!(
+            &rs_src[rfix.byte_start..rfix.byte_end],
+            "println!(\"val={}\", x)"
+        );
+        assert_eq!(rfix.replacement, "eprintln!(\"val={}\", x)");
+    }
+
+    #[test]
+    fn suppresses_ast_violations_only_when_reason_is_present() {
+        let yaml = r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["src/**"]
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.log($$$ARGS)"
+    message: "No console.log"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let engine = CompiledAstEngine::compile(&spec).unwrap();
+
+        let src = r#"
+// polybound-ignore ast/no-console-log -- startup diagnostic
+console.log('allowed 1');
+console.log('allowed 2'); // polybound-ignore no-console-log -- cli output
+// polybound-ignore ast/no-console-log
+console.log('not suppressed');
+"#;
+        let res = analyze_file(
+            "src/a.ts",
+            Language::TypeScript,
+            Some("domain"),
+            src,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(res.suppressed_ast_count, 2);
+        assert_eq!(res.ast_violations.len(), 1);
+        assert_eq!(res.ast_violations[0].line, Some(6));
+        assert_eq!(res.suppressions.invalid_violations.len(), 1);
+        assert_eq!(res.suppressions.invalid_violations[0].line, Some(5));
     }
 }

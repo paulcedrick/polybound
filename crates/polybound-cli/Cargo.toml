@@ -18,4 +18,8 @@ polybound-graph.workspace = true
 polybound-mcp.workspace = true
 polybound-spec.workspace = true
 polybound-sync.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -8,6 +8,7 @@ use crate::{NamingStyle, PolyboundSpec};
 
 pub struct CompiledElement {
     pub type_name: String,
+    pub patterns: Vec<(String, GlobMatcher)>,
     pub matcher: GlobSet,
     pub entry_points: Vec<String>,
 }
@@ -24,6 +25,14 @@ pub struct LayoutCheck {
     pub expected: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutRuleMatch {
+    pub pattern: String,
+    pub expected: String,
+    pub passed: bool,
+    pub exempt_entry_file: bool,
+}
+
 pub struct ElementClassifier {
     elements: Vec<CompiledElement>,
     ignore: GlobSet,
@@ -35,14 +44,17 @@ impl ElementClassifier {
         let mut elements = Vec::with_capacity(spec.elements.len());
         for elem in &spec.elements {
             let mut builder = GlobSetBuilder::new();
+            let mut compiled_patterns = Vec::with_capacity(elem.patterns.len());
             for pat in &elem.patterns {
                 let glob = Glob::new(pat).with_context(|| {
                     format!("invalid element glob '{pat}' in '{}'", elem.type_name)
                 })?;
+                compiled_patterns.push((pat.clone(), glob.compile_matcher()));
                 builder.add(glob);
             }
             elements.push(CompiledElement {
                 type_name: elem.type_name.clone(),
+                patterns: compiled_patterns,
                 matcher: builder.build()?,
                 entry_points: elem.entry_points.clone(),
             });
@@ -83,9 +95,19 @@ impl ElementClassifier {
 
     /// Ordered first-match-wins classification against relative POSIX paths.
     pub fn classify(&self, rel_path: &str) -> Option<&str> {
+        self.classify_with_pattern(rel_path).map(|(elem, _)| elem)
+    }
+
+    /// Ordered first-match-wins classification returning `(element_type, matched_glob_pattern)`.
+    pub fn classify_with_pattern(&self, rel_path: &str) -> Option<(&str, &str)> {
         for elem in &self.elements {
             if elem.matcher.is_match(rel_path) {
-                return Some(elem.type_name.as_str());
+                for (pat, m) in &elem.patterns {
+                    if m.is_match(rel_path) {
+                        return Some((elem.type_name.as_str(), pat.as_str()));
+                    }
+                }
+                return Some((elem.type_name.as_str(), ""));
             }
         }
         None
@@ -114,6 +136,29 @@ impl ElementClassifier {
             }
         }
         None
+    }
+
+    /// Returns every layout rule whose glob matches `rel_path`, along with pass/fail status.
+    pub fn matching_layout_rules(&self, rel_path: &str) -> Vec<LayoutRuleMatch> {
+        let Some(file_name) = Path::new(rel_path).file_name().and_then(|n| n.to_str()) else {
+            return Vec::new();
+        };
+        let stem = strip_compound_stem(file_name);
+        let exempt_entry_file = matches!(stem, "index" | "__init__" | "mod" | "lib" | "main");
+
+        let mut matches = Vec::new();
+        for rule in &self.layout_rules {
+            if rule.matcher.is_match(rel_path) {
+                let passed = exempt_entry_file || rule.regex.is_match(stem);
+                matches.push(LayoutRuleMatch {
+                    pattern: rule.pattern.clone(),
+                    expected: rule.style.label(),
+                    passed,
+                    exempt_entry_file,
+                });
+            }
+        }
+        matches
     }
 }
 

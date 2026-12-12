@@ -1,7 +1,9 @@
+mod autofix;
 mod diagnostics;
 mod sarif;
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -9,7 +11,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use polybound_graph::{render_mermaid, run_check, CheckOptions};
 use polybound_mcp::serve_stdio;
-use polybound_spec::{builtin_presets, find_builtin_preset, Baseline, PolyboundSpec};
+use polybound_spec::{
+    builtin_presets, explain_path, find_builtin_preset, Baseline, DefaultPolicy, PathExplanation,
+    PolyboundSpec, Severity,
+};
 use polybound_sync::apply_sync;
 use serde_json::json;
 
@@ -61,6 +66,20 @@ enum Commands {
         /// Snapshot current violations into the baseline file (.polybound-baseline.json)
         #[arg(long)]
         update_baseline: bool,
+        /// Apply available AST autofix templates (`fix:`) safely in-place
+        #[arg(long)]
+        fix: bool,
+        /// Preview AST autofixes without modifying files on disk (requires --fix)
+        #[arg(long, requires = "fix")]
+        dry_run: bool,
+    },
+    /// Explain which element layer, allowMatrix targets, entrypoints, layout rules, and AST rules apply to a path
+    Explain {
+        /// File path to explain (repository-relative or absolute path inside the repo)
+        path: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Sync AGENTS.md, Claude Code hooks, Cursor rules, and pre-commit hooks from polybound.yaml
     Sync {
@@ -120,6 +139,8 @@ fn run() -> Result<ExitCode> {
             output,
             no_baseline,
             update_baseline,
+            fix,
+            dry_run,
         } => {
             let spec = PolyboundSpec::load(&config_path)?;
             let only_files = if changed {
@@ -153,15 +174,22 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let report = run_check(
-                &repo_root,
-                &spec,
-                &CheckOptions {
-                    only_files,
-                    apply_baseline: !no_baseline,
-                    baseline_path: None,
-                },
-            )?;
+            let check_opts = CheckOptions {
+                only_files,
+                apply_baseline: !no_baseline,
+                baseline_path: None,
+            };
+
+            let mut report = run_check(&repo_root, &spec, &check_opts)?;
+            let fix_summary = if fix {
+                let summary = autofix::apply_fixes(&repo_root, &report.violations, dry_run)?;
+                if !dry_run && summary.edits_applied > 0 {
+                    report = run_check(&repo_root, &spec, &check_opts)?;
+                }
+                Some(summary)
+            } else {
+                None
+            };
 
             let output_path = output.map(|p| {
                 if p.is_absolute() {
@@ -177,7 +205,7 @@ fn run() -> Result<ExitCode> {
                         // Silent success: 0 bytes stdout/stderr to conserve agent context tokens
                         return Ok(ExitCode::SUCCESS);
                     }
-                    let payload = json!({
+                    let mut payload = json!({
                         "status": "blocked",
                         "exitCode": 2,
                         "errors": report.error_count(),
@@ -185,6 +213,9 @@ fn run() -> Result<ExitCode> {
                         "elapsedMs": report.elapsed_ms,
                         "violations": report.violations,
                     });
+                    if let Some(summary) = &fix_summary {
+                        payload["autofix"] = serde_json::to_value(summary)?;
+                    }
                     let rendered = serde_json::to_string_pretty(&payload)?;
                     if let Some(path) = output_path {
                         write_output_file(&path, &rendered)?;
@@ -194,7 +225,13 @@ fn run() -> Result<ExitCode> {
                     Ok(ExitCode::from(2))
                 }
                 OutputFormat::Json => {
-                    let rendered = serde_json::to_string_pretty(&report)?;
+                    let rendered = if let Some(summary) = &fix_summary {
+                        let mut val = serde_json::to_value(&report)?;
+                        val["autofix"] = serde_json::to_value(summary)?;
+                        serde_json::to_string_pretty(&val)?
+                    } else {
+                        serde_json::to_string_pretty(&report)?
+                    };
                     if let Some(path) = output_path {
                         write_output_file(&path, &rendered)?;
                     } else {
@@ -220,10 +257,20 @@ fn run() -> Result<ExitCode> {
                     })
                 }
                 OutputFormat::Human => {
+                    let fix_banner = fix_summary
+                        .as_ref()
+                        .map(|s| autofix::render_fix_summary(s, dry_run))
+                        .unwrap_or_default();
                     if let Some(path) = output_path {
-                        let rendered = diagnostics::render_human_report(&repo_root, &report, false);
+                        let mut rendered = fix_banner;
+                        rendered.push_str(&diagnostics::render_human_report(
+                            &repo_root, &report, false,
+                        ));
                         write_output_file(&path, &rendered)?;
                     } else {
+                        if !fix_banner.is_empty() {
+                            print!("{fix_banner}");
+                        }
                         diagnostics::print_human_report(&repo_root, &report);
                     }
                     Ok(if report.has_errors() {
@@ -233,6 +280,20 @@ fn run() -> Result<ExitCode> {
                     })
                 }
             }
+        }
+        Commands::Explain {
+            path,
+            json: as_json,
+        } => {
+            let spec = PolyboundSpec::load(&config_path)?;
+            let rel_path = normalize_cli_path(&repo_root, &path);
+            let explained = explain_path(&spec, &rel_path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&explained)?);
+            } else {
+                print!("{}", render_explain_human(&explained));
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Sync { dry_run } => {
             let spec = PolyboundSpec::load(&config_path)?;
@@ -297,6 +358,154 @@ fn run() -> Result<ExitCode> {
     }
 }
 
+fn normalize_cli_path(repo_root: &Path, path: &Path) -> String {
+    let stripped = if path.is_absolute() {
+        path.strip_prefix(repo_root).unwrap_or(path)
+    } else {
+        path
+    };
+    stripped
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn severity_label(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Off => "off",
+    }
+}
+
+fn default_policy_label(policy: DefaultPolicy) -> &'static str {
+    match policy {
+        DefaultPolicy::Allow => "allow",
+        DefaultPolicy::Deny => "deny",
+    }
+}
+
+fn render_explain_human(exp: &PathExplanation) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Path:          {}", exp.path);
+    let lang_line = match exp.language {
+        Some(lang) if exp.language_enabled => lang.as_str().to_string(),
+        Some(lang) => format!("{} (not enabled in `languages:`)", lang.as_str()),
+        None => "(unsupported / unknown)".to_string(),
+    };
+    let _ = writeln!(out, "Language:      {lang_line}");
+    let _ = writeln!(
+        out,
+        "Ignored:       {}",
+        if exp.ignored {
+            "yes (excluded by `ignore:`)"
+        } else {
+            "no"
+        }
+    );
+
+    match &exp.element {
+        Some(elem) => {
+            let pat = exp
+                .matched_pattern
+                .as_deref()
+                .map(|p| format!("  (matched: `{p}`)"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "Element:       {elem}{pat}");
+            if let Some(desc) = &exp.element_description {
+                let _ = writeln!(out, "Description:   {desc}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "Element:       (unclassified)");
+        }
+    }
+
+    let policy_lbl = default_policy_label(exp.default_policy);
+    if exp.element.is_some() {
+        let allowed_str = if exp.allow_matrix_explicit {
+            if exp.allowed_targets.is_empty() {
+                "(none)".to_string()
+            } else {
+                exp.allowed_targets.join(", ")
+            }
+        } else {
+            format!("(not in allowMatrix -> default policy: {policy_lbl})")
+        };
+        let _ = writeln!(
+            out,
+            "Allowed deps:  {allowed_str}  (default policy: {policy_lbl})"
+        );
+
+        let ep_str = if exp.entry_points.is_empty() {
+            "(none configured)".to_string()
+        } else {
+            let status = if exp.is_entry_point {
+                "this file IS a public entrypoint"
+            } else {
+                "internal module"
+            };
+            format!("{}  ({status})", exp.entry_points.join(", "))
+        };
+        let _ = writeln!(out, "Entrypoints:   {ep_str}");
+        let _ = writeln!(
+            out,
+            "Encapsulation: {}",
+            severity_label(exp.encapsulate_internals)
+        );
+    }
+
+    let _ = writeln!(out);
+    if exp.layout_rules.is_empty() {
+        let _ = writeln!(out, "Layout rules:  (none matching)");
+    } else {
+        let _ = writeln!(out, "Layout rules ({}):", exp.layout_rules.len());
+        for rule in &exp.layout_rules {
+            let icon = if rule.passed { "✓" } else { "✗" };
+            let status = if rule.exempt_entry_file {
+                "pass (canonical entry file)"
+            } else if rule.passed {
+                "pass"
+            } else {
+                "fail"
+            };
+            let _ = writeln!(
+                out,
+                "  {icon} {}  ->  {}  ({status})",
+                rule.pattern, rule.expected
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    if exp.ast_rules.is_empty() {
+        let _ = writeln!(out, "Applicable AST rules: (none)");
+    } else {
+        let _ = writeln!(out, "Applicable AST rules ({}):", exp.ast_rules.len());
+        for rule in &exp.ast_rules {
+            let origin = rule
+                .origin
+                .as_deref()
+                .map(|o| format!(" (from {o})"))
+                .unwrap_or_default();
+            let fix_tag = if rule.has_fix { " [autofix]" } else { "" };
+            let _ = writeln!(
+                out,
+                "  • {} [{}]{origin}{fix_tag}",
+                rule.rule,
+                severity_label(rule.severity)
+            );
+            let _ = writeln!(out, "    {}", rule.message);
+            if let Some(fix) = &rule.fix {
+                let _ = writeln!(out, "    fix: `{fix}`");
+            }
+        }
+    }
+
+    out
+}
+
 fn write_output_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -343,4 +552,75 @@ fn git_changed_files(repo_root: &Path) -> Result<HashSet<String>> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn renders_human_explain_with_preset_origin_and_autofix_badge() {
+        let yaml = r#"
+version: 1
+extends: ["preset:hexagonal", "preset:agent-guardrails"]
+rules:
+  layout:
+    "src/domain/**": snake_case
+astRules:
+  - id: no-console-log-in-core
+    fix: "logger.$METHOD($$$ARGS)"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let explained = explain_path(&spec, "src/domain/order_repo.ts").unwrap();
+        let rendered = render_explain_human(&explained);
+
+        assert!(rendered.contains("Element:       domain"));
+        assert!(rendered.contains("Entrypoints:   index.ts"));
+        assert!(rendered.contains("src/domain/**  ->  snake_case  (pass)"));
+        assert!(rendered
+            .contains("ast/no-console-log-in-core [error] (from preset:hexagonal) [autofix]"));
+        assert!(rendered.contains("ast/no-empty-catch [error] (from preset:agent-guardrails)"));
+    }
+
+    #[test]
+    fn check_fix_roundtrip_eliminates_fixable_ast_violations() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/domain")).unwrap();
+        let target = root.join("src/domain/order.ts");
+        std::fs::write(&target, "console.log('hi', 1);\nconsole.debug('d');\n").unwrap();
+
+        let yaml = r#"
+version: 1
+languages: [typescript]
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.$METHOD($$$ARGS)"
+    where:
+      METHOD: "^(log|debug)$"
+    fix: "logger.$METHOD($$$ARGS)"
+    message: "Use logger.$METHOD instead"
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+
+        let before = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert_eq!(before.violations.len(), 2);
+
+        let summary = autofix::apply_fixes(root, &before.violations, false).unwrap();
+        assert_eq!(summary.files_modified, 1);
+        assert_eq!(summary.edits_applied, 2);
+
+        let after = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert!(after.violations.is_empty(), "got: {:?}", after.violations);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "logger.log('hi', 1);\nlogger.debug('d');\n"
+        );
+    }
 }
