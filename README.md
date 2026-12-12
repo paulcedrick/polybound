@@ -17,6 +17,9 @@
 - **Auditable inline suppressions**: Suppress one-off AST, boundary, or encapsulation violations inline with a mandatory reason (`// polybound-ignore <rule> -- <reason>` for TS/JS/Go/Rust, `# polybound-ignore <rule> -- <reason>` for Python) on the same or immediately preceding line; reasonless or malformed suppressions are flagged as `suppression/invalid` and never suppress violations.
 - **Built-in rule packs & `extends`**: Start in 5 lines of YAML with `extends: ["preset:hexagonal", "preset:agent-guardrails"]` (plus `preset:layered` and relative local YAML inheritance), and customize or disable individual preset rules by `id`.
 - **Compiler-grade source-frame diagnostics (`miette`)**: `--format human` underlines exact offending spans with surrounding source context, remediation guidance, autofix hints, and ADR links (clamping tall multi-line AST matches to their opening signature).
+- **Monorepo performance & incremental watch mode**:
+  - Persistent content-hash `FileAnalysis` cache (`.git/polybound-cache.json`, or `--cache-dir <PATH>`, disabled via `--no-cache`) with a racy-mtime-safe `(mtime, size)` fast path and BLAKE3 invalidation on source, `polybound.yaml`, extended preset/file, or binary version changes.
+  - `polybound check --watch`: Debounced incremental file watcher (ignoring `.git`, `target`, `node_modules`, and cache files) that re-parses only modified files in memory and re-renders `miette` diagnostics with sub-50ms turnaround, live-reloading `polybound.yaml` and extended YAML files on save.
 - **Built for AI coding agents**:
   - `--format agent`: **Silent on pass** (0 tokens wasted, exit `0`); structured remediation JSON with `suggestedFix` byte replacements, ADR links, and exit code `2` on failure for blocking `PostToolUse` / `Stop` hooks.
   - `polybound explain <path>`: Inspect which element layer, `allowMatrix` targets, `entryPoints`, `layout` rules, and applicable `astRules` (including inherited preset rules) apply to any file path.
@@ -46,6 +49,14 @@ polybound presets --show agent-guardrails
 
 # Run all boundary, cycle, layout, and AST rules (with miette source frames)
 polybound check
+
+# Show cache hit/miss telemetry, override cache dir, or bypass cache
+polybound check --verbose
+polybound check --cache-dir .cache/polybound
+polybound check --no-cache
+
+# Watch files and incrementally re-check on save (<50ms turnaround)
+polybound check --watch
 
 # Preview or apply AST autofixes (`fix:` templates) safely in-place
 polybound check --fix --dry-run
@@ -214,12 +225,12 @@ sync:
 
 ```text
 crates/
-├── polybound-spec     # YAML config schema, presets/extends resolver, glob classifier, explain, baseline & violation types
+├── polybound-spec     # YAML config schema, presets/extends resolver, spec fingerprinting, glob classifier, explain, baseline & violation types
 ├── polybound-extract  # Tree-sitter import extractor, inline suppressions, manifest resolvers, single-pass relational AST + autofix engine
-├── polybound-graph    # Parallel walker, petgraph matrix/encapsulation/cycle/layout evaluator
+├── polybound-graph    # Parallel walker, persistent content-hash cache, incremental CheckSession, petgraph boundary/cycle/layout engine
 ├── polybound-sync     # AGENTS.md + Claude Code & Cursor hook/rule generator
 ├── polybound-mcp      # Zero-overhead JSON-RPC 2.0 stdio MCP server
-└── polybound-cli      # CLI entrypoint (`check --fix`, `explain`, `sync`, `mcp`, `init`, `map`, `presets`) + miette diagnostics
+└── polybound-cli      # CLI entrypoint (`check [--watch] [--fix]`, `explain`, `sync`, `mcp`, `init`, `map`, `presets`) + miette & SARIF diagnostics
 ```
 
 ## License

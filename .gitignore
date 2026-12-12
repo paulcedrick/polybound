@@ -3,3 +3,4 @@
 .DS_Store
 *.swp
 .polybound-tmp/
+.polybound-cache.json

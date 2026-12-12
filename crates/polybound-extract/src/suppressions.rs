@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use polybound_spec::{Language, Severity, Violation, ViolationKind};
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SuppressionDirective {
     pub comment_line: usize,
     pub target_line: usize,
@@ -11,9 +13,10 @@ pub struct SuppressionDirective {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileSuppressions {
-    by_target_line: HashMap<usize, Vec<SuppressionDirective>>,
+    by_target_line: BTreeMap<usize, Vec<SuppressionDirective>>,
     pub directives: Vec<SuppressionDirective>,
     pub invalid_violations: Vec<Violation>,
 }
@@ -97,7 +100,7 @@ pub fn extract_suppressions(
         .map(|c| c.comment_line)
         .collect();
 
-    let mut by_target_line: HashMap<usize, Vec<SuppressionDirective>> = HashMap::new();
+    let mut by_target_line: BTreeMap<usize, Vec<SuppressionDirective>> = BTreeMap::new();
     let mut directives = Vec::new();
     let mut invalid_violations = Vec::new();
 

@@ -1,3 +1,6 @@
+pub mod cache;
+pub mod session;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -6,13 +9,15 @@ use anyhow::Result;
 use ignore::WalkBuilder;
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
-use polybound_extract::{analyze_file, CompiledAstEngine, FileAnalysis, WorkspaceManifest};
+use polybound_extract::{CompiledAstEngine, FileAnalysis, WorkspaceManifest};
 use polybound_spec::{
     classifier::normalize_rel_path, Baseline, ElementClassifier, Language, PolyboundSpec, Severity,
     Violation, ViolationKind,
 };
-use rayon::prelude::*;
 use serde::Serialize;
+
+pub use cache::{resolve_cache_path, CacheStats};
+pub use session::{is_manifest_file, CheckSession, IncrementalResult};
 
 #[derive(Debug, Default, Clone)]
 pub struct CheckOptions {
@@ -23,6 +28,10 @@ pub struct CheckOptions {
     pub apply_baseline: bool,
     /// Optional explicit baseline file path override.
     pub baseline_path: Option<PathBuf>,
+    /// Bypass reading and writing the persistent analysis disk cache.
+    pub no_cache: bool,
+    /// Optional explicit directory for storing the persistent analysis cache.
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +42,7 @@ pub struct CheckReport {
     pub suppressed_by_baseline: usize,
     pub suppressed_by_comment: usize,
     pub elapsed_ms: u128,
+    pub cache: CacheStats,
     pub violations: Vec<Violation>,
     pub element_edges: Vec<(String, String)>,
 }
@@ -67,18 +77,20 @@ pub struct PlacementVerdict {
     pub violations: Vec<Violation>,
 }
 
-struct DiscoveredFile {
-    rel_path: String,
-    abs_path: PathBuf,
-    lang: Language,
-    element: Option<String>,
+pub(crate) struct DiscoveredFile {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub lang: Language,
+    pub element: Option<String>,
 }
 
-struct ParsedFile {
-    rel_path: String,
-    lang: Language,
-    element: Option<String>,
-    analysis: FileAnalysis,
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedFile {
+    pub rel_path: String,
+    pub lang: Language,
+    pub element: Option<String>,
+    pub content_hash: String,
+    pub analysis: FileAnalysis,
 }
 
 pub fn discover_source_files(
@@ -132,6 +144,7 @@ pub fn run_check(
     let started = Instant::now();
     let classifier = ElementClassifier::compile(spec)?;
     let ast_engine = CompiledAstEngine::compile(spec)?;
+    let spec_fingerprint = spec.fingerprint();
 
     let raw_files = discover_source_files(repo_root, spec, &classifier);
     let indexed_set: HashSet<String> = raw_files.iter().map(|(r, _, _)| r.clone()).collect();
@@ -150,30 +163,52 @@ pub fn run_check(
         })
         .collect();
 
-    let files_scanned = discovered.len();
+    let (cache_path, mut disk_cache, loaded_from_disk) = if opts.no_cache {
+        (None, None, false)
+    } else {
+        let path = resolve_cache_path(repo_root, opts.cache_dir.as_deref());
+        let (cache, loaded) = cache::DiskCache::load_or_new(&path, &spec_fingerprint);
+        (Some(path), Some(cache), loaded)
+    };
 
-    // Parallel parse + import extraction + inline AST evaluation
-    let parsed: Vec<ParsedFile> = discovered
-        .par_iter()
-        .filter_map(|df| {
-            let source = std::fs::read_to_string(&df.abs_path).ok()?;
-            let analysis = analyze_file(
-                &df.rel_path,
-                df.lang,
-                df.element.as_deref(),
-                &source,
-                &ast_engine,
-            )
-            .ok()?;
-            Some(ParsedFile {
-                rel_path: df.rel_path.clone(),
-                lang: df.lang,
-                element: df.element.clone(),
-                analysis,
-            })
-        })
-        .collect();
+    let (parsed, cache_stats, cache_dirty) = session::analyze_batch(
+        &discovered,
+        &ast_engine,
+        disk_cache.as_mut(),
+        loaded_from_disk,
+        true,
+    );
 
+    if let (Some(path), Some(cache)) = (cache_path.as_ref(), disk_cache.as_mut()) {
+        if cache_dirty {
+            let _ = cache.save_atomic(path);
+        }
+    }
+
+    evaluate_parsed_files(
+        repo_root,
+        spec,
+        &classifier,
+        &manifest,
+        &parsed,
+        opts,
+        cache_stats,
+        started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_parsed_files(
+    repo_root: &Path,
+    spec: &PolyboundSpec,
+    classifier: &ElementClassifier,
+    manifest: &WorkspaceManifest,
+    parsed: &BTreeMap<String, ParsedFile>,
+    opts: &CheckOptions,
+    cache_stats: CacheStats,
+    started: Instant,
+) -> Result<CheckReport> {
+    let files_scanned = parsed.len();
     let mut violations: Vec<Violation> = Vec::new();
     let mut element_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut edges_checked = 0usize;
@@ -182,12 +217,12 @@ pub fn run_check(
     // Build petgraph file graph for cycle detection
     let mut graph: DiGraph<String, ()> = DiGraph::new();
     let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
-    for pf in &parsed {
+    for pf in parsed.values() {
         let idx = graph.add_node(pf.rel_path.clone());
         node_map.insert(pf.rel_path.clone(), idx);
     }
 
-    for pf in &parsed {
+    for pf in parsed.values() {
         // 1. Filesystem layout & naming check
         if let Some(layout_err) = classifier.check_layout(&pf.rel_path) {
             violations.push(Violation {
@@ -438,6 +473,7 @@ pub fn run_check(
         suppressed_by_baseline,
         suppressed_by_comment,
         elapsed_ms: started.elapsed().as_millis(),
+        cache: cache_stats,
         violations,
         element_edges: element_edges_set.into_iter().collect(),
     })
@@ -774,6 +810,301 @@ astRules:
             rules.contains(&"ast/no-unwrap"),
             "expected Rust AST violation, got: {rules:?}"
         );
+    }
+
+    #[test]
+    fn disk_cache_hits_on_unchanged_and_invalidates_on_source_or_spec_or_extends_change() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src/domain")).unwrap();
+        fs::create_dir_all(root.join("src/infra")).unwrap();
+
+        let base_cfg = root.join("base.yaml");
+        let main_cfg = root.join("polybound.yaml");
+
+        fs::write(
+            &base_cfg,
+            r#"
+version: 1
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.log($$$ARGS)"
+    message: "No console.log in domain"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &main_cfg,
+            r#"
+version: 1
+extends: ["./base.yaml"]
+languages: [typescript]
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+  - type: infra
+    patterns: ["src/infra/**"]
+allowMatrix:
+  domain: []
+  infra: [domain]
+"#,
+        )
+        .unwrap();
+
+        fs::write(root.join("src/infra/db.ts"), "export const db = 1;\n").unwrap();
+        fs::write(
+            root.join("src/domain/order.ts"),
+            "export const order = 1;\n",
+        )
+        .unwrap();
+
+        let spec = PolyboundSpec::load(&main_cfg).unwrap();
+
+        // 1. Cold run: all misses, cache saved under .git/polybound-cache.json
+        let r1 = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert_eq!(r1.files_scanned, 2);
+        assert!(r1.cache.enabled);
+        assert_eq!(r1.cache.hits, 0);
+        assert_eq!(r1.cache.misses, 2);
+        assert!(r1.violations.is_empty());
+        let cache_file = resolve_cache_path(root, None);
+        assert_eq!(cache_file, root.join(".git/polybound-cache.json"));
+        assert!(cache_file.exists());
+
+        // 2. Warm run with unchanged files: 100% cache hits
+        let r2 = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert_eq!(r2.cache.hits, 2);
+        assert_eq!(r2.cache.misses, 0);
+        assert_eq!(r2.violations, r1.violations);
+
+        // 3. Simulate aged cache saved_at so stat (mtime, size) fast-path engages without hashing
+        {
+            let mut raw: cache::DiskCache =
+                serde_json::from_slice(&fs::read(&cache_file).unwrap()).unwrap();
+            raw.saved_at_secs = raw.saved_at_secs.saturating_add(10);
+            fs::write(&cache_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        }
+        let r_stat = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert_eq!(r_stat.cache.stat_hits, 2);
+        assert_eq!(r_stat.cache.hash_hits, 0);
+        assert_eq!(r_stat.cache.misses, 0);
+
+        // 4. Modify a single source file (introducing an AST + boundary violation):
+        //    only that 1 file misses while the untouched file stays a cache hit!
+        fs::write(
+            root.join("src/domain/order.ts"),
+            "import { db } from '../infra/db';\nconsole.log(db);\n",
+        )
+        .unwrap();
+        let r3 = run_check(root, &spec, &CheckOptions::default()).unwrap();
+        assert_eq!(r3.cache.hits, 1);
+        assert_eq!(r3.cache.misses, 1);
+        assert_eq!(r3.violations.len(), 2);
+
+        // 5. Modify extended base.yaml (disable AST rule): spec fingerprint changes -> full invalidation
+        fs::write(
+            &base_cfg,
+            r#"
+version: 1
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    severity: off
+    pattern: "console.log($$$ARGS)"
+    message: "No console.log in domain"
+"#,
+        )
+        .unwrap();
+        let spec_after_extends = PolyboundSpec::load(&main_cfg).unwrap();
+        let r4 = run_check(root, &spec_after_extends, &CheckOptions::default()).unwrap();
+        assert_eq!(r4.cache.hits, 0);
+        assert_eq!(r4.cache.misses, 2);
+        assert_eq!(r4.violations.len(), 1);
+        assert_eq!(r4.violations[0].rule, "boundaries/allow-matrix");
+
+        // 6. Modify polybound.yaml directly (allow domain -> infra): spec fingerprint changes -> full invalidation
+        fs::write(
+            &main_cfg,
+            r#"
+version: 1
+extends: ["./base.yaml"]
+languages: [typescript]
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+  - type: infra
+    patterns: ["src/infra/**"]
+allowMatrix:
+  domain: [infra]
+  infra: [domain]
+"#,
+        )
+        .unwrap();
+        let spec_after_main = PolyboundSpec::load(&main_cfg).unwrap();
+        let r5 = run_check(root, &spec_after_main, &CheckOptions::default()).unwrap();
+        assert_eq!(r5.cache.hits, 0);
+        assert_eq!(r5.cache.misses, 2);
+        assert!(r5.violations.is_empty());
+
+        // 7. --no-cache skips reading and writing cache
+        let custom_cache_dir = root.join("custom-cache");
+        let r_nocache = run_check(
+            root,
+            &spec_after_main,
+            &CheckOptions {
+                no_cache: true,
+                cache_dir: Some(custom_cache_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!r_nocache.cache.enabled);
+        assert_eq!(r_nocache.cache.hits, 0);
+        assert_eq!(r_nocache.cache.misses, 2);
+        assert!(!custom_cache_dir.exists());
+    }
+
+    #[test]
+    fn incremental_session_reanalyzes_only_changed_files_and_tracks_cycles() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::create_dir_all(root.join("src/b")).unwrap();
+        fs::write(root.join("src/a/one.ts"), "export const one = 1;\n").unwrap();
+        fs::write(
+            root.join("src/b/two.ts"),
+            "import { one } from '../a/one';\nexport const two = one;\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+version: 1
+languages: [typescript]
+elements:
+  - type: a
+    patterns: ["src/a/**"]
+  - type: b
+    patterns: ["src/b/**"]
+allowMatrix:
+  a: [b]
+  b: [a]
+rules:
+  noCycles: error
+"#;
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let opts = CheckOptions::default();
+
+        let (mut session, initial) = CheckSession::new(root, spec, &opts).unwrap();
+        assert_eq!(initial.files_scanned, 2);
+        assert!(initial.violations.is_empty());
+
+        // Introduce a cycle by modifying ONLY src/a/one.ts
+        let one_path = root.join("src/a/one.ts");
+        fs::write(
+            &one_path,
+            "import { two } from '../b/two';\nexport const one = two;\n",
+        )
+        .unwrap();
+
+        let inc1 = session
+            .recheck_paths(std::slice::from_ref(&one_path), &opts)
+            .unwrap();
+        assert_eq!(inc1.reanalyzed_files, vec!["src/a/one.ts".to_string()]);
+        assert_eq!(inc1.report.cache.misses, 1);
+        assert_eq!(inc1.report.cache.hits, 1);
+        assert!(inc1
+            .report
+            .violations
+            .iter()
+            .any(|v| v.rule == "boundaries/no-cycles"));
+
+        // Re-running with identical content skips Tree-sitter completely
+        let inc_same = session
+            .recheck_paths(std::slice::from_ref(&one_path), &opts)
+            .unwrap();
+        assert!(inc_same.reanalyzed_files.is_empty());
+        assert_eq!(inc_same.report.cache.misses, 0);
+        assert_eq!(inc_same.report.cache.hash_hits, 1);
+
+        // Fix the cycle and verify violation clears
+        fs::write(&one_path, "export const one = 1;\n").unwrap();
+        let inc2 = session.recheck_paths(&[one_path], &opts).unwrap();
+        assert_eq!(inc2.reanalyzed_files, vec!["src/a/one.ts".to_string()]);
+        assert!(inc2.report.violations.is_empty());
+
+        // Add and then delete a new file
+        let extra_path = root.join("src/a/extra.ts");
+        fs::write(&extra_path, "export const extra = 42;\n").unwrap();
+        let inc_add = session
+            .recheck_paths(std::slice::from_ref(&extra_path), &opts)
+            .unwrap();
+        assert_eq!(inc_add.report.files_scanned, 3);
+        assert!(inc_add.manifest_rebuilt);
+
+        fs::remove_file(&extra_path).unwrap();
+        let inc_del = session.recheck_paths(&[extra_path], &opts).unwrap();
+        assert_eq!(inc_del.report.files_scanned, 2);
+        assert_eq!(inc_del.removed_files, vec!["src/a/extra.ts".to_string()]);
+        assert!(inc_del.manifest_rebuilt);
+    }
+
+    #[test]
+    fn cache_invalidates_on_same_size_edit_and_preset_change() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/lib.rs");
+        // Exact same byte length (41 bytes) before and after edit
+        fs::write(&file, "pub fn a(x: Option<i32>) { let _ = x;  }\n").unwrap();
+
+        let cfg = root.join("polybound.yaml");
+        fs::write(
+            &cfg,
+            r#"
+version: 1
+extends: ["preset:agent-guardrails"]
+languages: [rust]
+"#,
+        )
+        .unwrap();
+
+        let spec1 = PolyboundSpec::load(&cfg).unwrap();
+        let r1 = run_check(root, &spec1, &CheckOptions::default()).unwrap();
+        assert!(r1.violations.is_empty());
+        assert_eq!(r1.cache.misses, 1);
+
+        // Immediately overwrite with same-length source triggering preset AST rule `dbg!()`
+        fs::write(&file, "pub fn a(x: Option<i32>) { dbg!(x);    }\n").unwrap();
+        let r2 = run_check(root, &spec1, &CheckOptions::default()).unwrap();
+        assert_eq!(r2.cache.misses, 1);
+        assert!(
+            r2.violations.iter().any(|v| v.rule == "ast/no-rust-dbg"),
+            "same-size edit within racy-mtime window must invalidate cache, got: {:?}",
+            r2.violations
+        );
+
+        // Removing the preset from `extends:` invalidates the cache via spec_fingerprint
+        fs::write(
+            &cfg,
+            r#"
+version: 1
+languages: [rust]
+"#,
+        )
+        .unwrap();
+        let spec2 = PolyboundSpec::load(&cfg).unwrap();
+        let r3 = run_check(root, &spec2, &CheckOptions::default()).unwrap();
+        assert_eq!(r3.cache.hits, 0);
+        assert_eq!(r3.cache.misses, 1);
+        assert!(r3.violations.is_empty());
     }
 
     #[test]

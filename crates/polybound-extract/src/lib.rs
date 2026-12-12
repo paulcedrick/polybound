@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{anyhow, Result};
 use polybound_spec::{Language, Violation};
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Language as TsLanguage, Parser, Tree};
 
 pub use ast_rules::CompiledAstEngine;
@@ -14,7 +15,8 @@ pub use imports::ExtractedImport;
 pub use resolver::WorkspaceManifest;
 pub use suppressions::{FileSuppressions, SuppressionDirective};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileAnalysis {
     pub imports: Vec<ExtractedImport>,
     pub ast_violations: Vec<Violation>,

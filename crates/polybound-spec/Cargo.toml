@@ -8,9 +8,13 @@ description = "Declarative architecture spec, glob classifier, and violation mod
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 globset.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

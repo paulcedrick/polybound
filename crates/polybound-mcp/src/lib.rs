@@ -272,7 +272,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, config_path: &Path)
                 &CheckOptions {
                     only_files,
                     apply_baseline: true,
-                    baseline_path: None,
+                    ..Default::default()
                 },
             )?;
             Ok(serde_json::to_value(report)?)

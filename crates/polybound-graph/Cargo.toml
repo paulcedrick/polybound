@@ -8,6 +8,7 @@ description = "Parallel dependency graph, boundary, encapsulation, cycle, and la
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 ignore.workspace = true
 petgraph.workspace = true
 polybound-extract.workspace = true

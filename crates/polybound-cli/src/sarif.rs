@@ -208,6 +208,7 @@ mod tests {
             suppressed_by_baseline: 0,
             suppressed_by_comment: 0,
             elapsed_ms: 5,
+            cache: Default::default(),
             violations,
             element_edges: vec![],
         }
