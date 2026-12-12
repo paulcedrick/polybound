@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod classifier;
+pub mod explain;
 pub mod presets;
 
 use std::collections::BTreeMap;
@@ -9,7 +10,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use baseline::Baseline;
-pub use classifier::{ElementClassifier, LayoutCheck};
+pub use classifier::{ElementClassifier, LayoutCheck, LayoutRuleMatch};
+pub use explain::{explain_path, ExplainedAstRule, ExplainedLayoutRule, PathExplanation};
 pub use presets::{builtin_presets, find_builtin_preset, PresetInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -396,11 +398,33 @@ pub struct AstRuleSpec {
     pub severity: Severity,
     #[serde(flatten)]
     pub matcher: AstMatcher,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
     pub message: String,
     #[serde(default)]
     pub remediation: Option<String>,
     #[serde(default)]
     pub adr: Option<String>,
+    /// Optional provenance label when inherited via `extends:` (e.g. `preset:agent-guardrails`).
+    #[serde(skip)]
+    pub origin: Option<String>,
+}
+
+impl AstRuleSpec {
+    /// Returns the languages this rule targets, inferring from `queries` keys or
+    /// falling back to the workspace's configured `default_langs` when `languages` is empty.
+    pub fn effective_languages(&self, default_langs: &[Language]) -> Vec<Language> {
+        if !self.languages.is_empty() {
+            return self.languages.clone();
+        }
+        let mut inferred = Vec::new();
+        self.matcher.collect_query_languages(&mut inferred);
+        if !inferred.is_empty() {
+            inferred
+        } else {
+            default_langs.to_vec()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +619,15 @@ pub enum ViolationKind {
     CircularDependency,
     InvalidLayout,
     AstRule,
+    InvalidSuppression,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedFix {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub replacement: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +658,8 @@ pub struct Violation {
     pub remediation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fix: Option<SuggestedFix>,
 }
 
 impl Violation {
@@ -736,5 +771,34 @@ astRules:
         .unwrap();
         let spec3 = PolyboundSpec::load(&cfg_path).unwrap();
         assert_ne!(fp1, spec3.fingerprint());
+    }
+
+    #[test]
+    fn suggested_fix_does_not_alter_violation_fingerprint() {
+        let mut v = Violation {
+            rule: "ast/no-console".to_string(),
+            kind: ViolationKind::AstRule,
+            severity: Severity::Error,
+            file: "src/domain/a.ts".to_string(),
+            line: Some(1),
+            column: Some(1),
+            byte_start: Some(0),
+            byte_end: Some(15),
+            from_element: Some("domain".to_string()),
+            to_element: None,
+            import_specifier: None,
+            target_file: None,
+            message: "No console.log".to_string(),
+            remediation: None,
+            adr: None,
+            suggested_fix: None,
+        };
+        let fp_without = v.fingerprint();
+        v.suggested_fix = Some(SuggestedFix {
+            byte_start: 0,
+            byte_end: 15,
+            replacement: "logger.log()".to_string(),
+        });
+        assert_eq!(fp_without, v.fingerprint());
     }
 }

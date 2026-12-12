@@ -40,6 +40,7 @@ pub struct CheckReport {
     pub files_scanned: usize,
     pub edges_checked: usize,
     pub suppressed_by_baseline: usize,
+    pub suppressed_by_comment: usize,
     pub elapsed_ms: u128,
     pub cache: CacheStats,
     pub violations: Vec<Violation>,
@@ -211,6 +212,7 @@ pub(crate) fn evaluate_parsed_files(
     let mut violations: Vec<Violation> = Vec::new();
     let mut element_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut edges_checked = 0usize;
+    let mut suppressed_by_comment = 0usize;
 
     // Build petgraph file graph for cycle detection
     let mut graph: DiGraph<String, ()> = DiGraph::new();
@@ -245,11 +247,14 @@ pub(crate) fn evaluate_parsed_files(
                     layout_err.expected
                 )),
                 adr: None,
+                suggested_fix: None,
             });
         }
 
-        // 2. Inline AST rule violations
+        // 2. Inline AST rule violations & malformed inline suppression comments
+        suppressed_by_comment += pf.analysis.suppressed_ast_count;
         violations.extend(pf.analysis.ast_violations.clone());
+        violations.extend(pf.analysis.suppressions.invalid_violations.clone());
 
         // 3. Import boundary & encapsulation checks
         let from_idx = node_map.get(&pf.rel_path).copied();
@@ -285,8 +290,18 @@ pub(crate) fn evaluate_parsed_files(
                 continue;
             }
 
+            let imp_lines = [imp.line, imp.stmt_line];
+
             // 3a. allowMatrix check
             if !spec.is_edge_allowed(from_elem, to_elem) {
+                if pf
+                    .analysis
+                    .suppressions
+                    .is_suppressed("boundaries/allow-matrix", &imp_lines)
+                {
+                    suppressed_by_comment += 1;
+                    continue;
+                }
                 let hint = spec.remediation_for_edge(from_elem, to_elem);
                 let allowed_list = spec
                     .allow_matrix
@@ -323,6 +338,7 @@ pub(crate) fn evaluate_parsed_files(
                         )
                     })),
                     adr: hint.and_then(|h| h.adr.clone()),
+                    suggested_fix: None,
                 });
                 continue;
             }
@@ -336,6 +352,14 @@ pub(crate) fn evaluate_parsed_files(
                             .and_then(|n| n.to_str())
                             .unwrap_or("");
                         if !entry_points.iter().any(|ep| ep == target_name) {
+                            if pf
+                                .analysis
+                                .suppressions
+                                .is_suppressed("boundaries/encapsulate-internals", &imp_lines)
+                            {
+                                suppressed_by_comment += 1;
+                                continue;
+                            }
                             violations.push(Violation {
                                 rule: "boundaries/encapsulate-internals".to_string(),
                                 kind: ViolationKind::DeepInternalImport,
@@ -358,6 +382,7 @@ pub(crate) fn evaluate_parsed_files(
                                     entry_points.join(", ")
                                 )),
                                 adr: None,
+                                suggested_fix: None,
                             });
                         }
                     }
@@ -396,6 +421,7 @@ pub(crate) fn evaluate_parsed_files(
                             .to_string(),
                     ),
                     adr: None,
+                    suggested_fix: None,
                 });
             }
         }
@@ -445,6 +471,7 @@ pub(crate) fn evaluate_parsed_files(
         files_scanned,
         edges_checked,
         suppressed_by_baseline,
+        suppressed_by_comment,
         elapsed_ms: started.elapsed().as_millis(),
         cache: cache_stats,
         violations,
@@ -496,6 +523,7 @@ pub fn evaluate_virtual_placement(
                 layout_err.expected
             )),
             adr: None,
+            suggested_fix: None,
         });
     }
 
@@ -538,6 +566,7 @@ pub fn evaluate_virtual_placement(
                             )
                         })),
                         adr: hint.and_then(|h| h.adr.clone()),
+                        suggested_fix: None,
                     });
                 } else if spec.rules.encapsulate_internals.is_enabled() && from_e != to_e {
                     if let Some(eps) = classifier.entry_points_for(to_e) {
@@ -569,6 +598,7 @@ pub fn evaluate_virtual_placement(
                                         eps.join(", ")
                                     )),
                                     adr: None,
+                                    suggested_fix: None,
                                 });
                             }
                         }
@@ -1075,5 +1105,88 @@ languages: [rust]
         assert_eq!(r3.cache.hits, 0);
         assert_eq!(r3.cache.misses, 1);
         assert!(r3.violations.is_empty());
+    }
+
+    #[test]
+    fn inline_suppressions_filter_boundaries_encapsulation_and_ast_and_flag_reasonless() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("packages/domain")).unwrap();
+        fs::create_dir_all(root.join("packages/infra")).unwrap();
+        fs::create_dir_all(root.join("services/auth/_internal")).unwrap();
+        fs::create_dir_all(root.join("services/billing")).unwrap();
+
+        fs::write(root.join("packages/infra/db.ts"), "export const db = {};\n").unwrap();
+        fs::write(
+            root.join("packages/domain/order.ts"),
+            "// polybound-ignore boundaries/allow-matrix -- temporary migration bridge\nimport {\n  db\n} from '../infra/db';\nconsole.log(db); // polybound-ignore no-console-log -- cli debug\n",
+        )
+        .unwrap();
+
+        // Python: valid suppression on one import, malformed reasonless suppression on another
+        fs::write(root.join("services/auth/__init__.py"), "def ok(): pass\n").unwrap();
+        fs::write(
+            root.join("services/auth/_internal/secret.py"),
+            "def raw(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("services/billing/ok_bridge.py"),
+            "# polybound-ignore boundaries/encapsulate-internals -- tracked in TICKET-42\nfrom services.auth._internal.secret import raw\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("services/billing/bad_bridge.py"),
+            "# polybound-ignore boundaries/encapsulate-internals\nfrom services.auth._internal.secret import raw\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+version: 1
+languages: [typescript, python]
+elements:
+  - type: domain
+    patterns: ["packages/domain/**"]
+  - type: infra
+    patterns: ["packages/infra/**"]
+  - type: auth
+    patterns: ["services/auth/**"]
+    entryPoints: ["__init__.py"]
+  - type: billing
+    patterns: ["services/billing/**"]
+allowMatrix:
+  domain: []
+  infra: [domain]
+  auth: []
+  billing: [auth]
+rules:
+  default: deny
+  encapsulateInternals: error
+astRules:
+  - id: no-console-log
+    languages: [typescript]
+    elements: [domain]
+    pattern: "console.log($$$ARGS)"
+    message: "No console.log"
+"#;
+
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let report = run_check(root, &spec, &CheckOptions::default()).unwrap();
+
+        // 3 valid suppressions: TS allow-matrix, TS AST console.log, Python encapsulation
+        assert_eq!(report.suppressed_by_comment, 3);
+        // Only bad_bridge.py should produce violations: invalid suppression + unsuppressed encapsulation
+        assert_eq!(report.violations.len(), 2, "got: {:?}", report.violations);
+        assert!(report
+            .violations
+            .iter()
+            .all(|v| v.file == "services/billing/bad_bridge.py"));
+        let rules: Vec<&str> = report.violations.iter().map(|v| v.rule.as_str()).collect();
+        assert!(rules.contains(&"suppression/invalid"), "got: {rules:?}");
+        assert!(
+            rules.contains(&"boundaries/encapsulate-internals"),
+            "got: {rules:?}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 pub mod ast_rules;
 pub mod imports;
 pub mod resolver;
+pub mod suppressions;
 
 use std::path::Path;
 
@@ -12,12 +13,15 @@ use tree_sitter::{Language as TsLanguage, Parser, Tree};
 pub use ast_rules::CompiledAstEngine;
 pub use imports::ExtractedImport;
 pub use resolver::WorkspaceManifest;
+pub use suppressions::{FileSuppressions, SuppressionDirective};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileAnalysis {
     pub imports: Vec<ExtractedImport>,
     pub ast_violations: Vec<Violation>,
+    pub suppressions: FileSuppressions,
+    pub suppressed_ast_count: usize,
 }
 
 pub fn ts_language_for(lang: Language, is_tsx: bool) -> TsLanguage {
@@ -59,7 +63,8 @@ pub fn parse_source(lang: Language, is_tsx: bool, source: &str) -> Result<(Tree,
     Ok((tree, ts_lang))
 }
 
-/// Single-pass file analysis: parses CST once and runs both import extraction and inline AST rules.
+/// Single-pass file analysis: parses CST once and runs import extraction, inline suppression
+/// scanning, and inline AST rules.
 pub fn analyze_file(
     rel_path: &str,
     lang: Language,
@@ -70,9 +75,25 @@ pub fn analyze_file(
     let is_tsx = is_tsx_path(rel_path);
     let (tree, ts_lang) = parse_source(lang, is_tsx, source)?;
     let imports = imports::extract_imports(lang, &tree, source);
-    let ast_violations = ast_engine.evaluate_tree(rel_path, lang, element, source, &tree, &ts_lang);
+    let suppressions = suppressions::extract_suppressions(rel_path, lang, element, &tree, source);
+    let raw_ast = ast_engine.evaluate_tree(rel_path, lang, element, source, &tree, &ts_lang);
+
+    let mut ast_violations = Vec::with_capacity(raw_ast.len());
+    let mut suppressed_ast_count = 0usize;
+    for v in raw_ast {
+        if let Some(line) = v.line {
+            if suppressions.is_suppressed(&v.rule, &[line]) {
+                suppressed_ast_count += 1;
+                continue;
+            }
+        }
+        ast_violations.push(v);
+    }
+
     Ok(FileAnalysis {
         imports,
         ast_violations,
+        suppressions,
+        suppressed_ast_count,
     })
 }

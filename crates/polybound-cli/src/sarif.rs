@@ -55,6 +55,7 @@ fn kind_tag(kind: &ViolationKind) -> &'static str {
         ViolationKind::CircularDependency => "cycle",
         ViolationKind::InvalidLayout => "layout",
         ViolationKind::AstRule => "ast-rule",
+        ViolationKind::InvalidSuppression => "suppression",
     }
 }
 
@@ -72,6 +73,9 @@ fn rule_short_description(v: &Violation) -> String {
         }
         ViolationKind::AstRule => {
             format!("Inline AST rule `{}`", v.rule)
+        }
+        ViolationKind::InvalidSuppression => {
+            format!("Inline suppression directive rule `{}`", v.rule)
         }
     }
 }
@@ -202,6 +206,7 @@ mod tests {
             files_scanned: 10,
             edges_checked: 20,
             suppressed_by_baseline: 0,
+            suppressed_by_comment: 0,
             elapsed_ms: 5,
             cache: Default::default(),
             violations,
@@ -237,6 +242,7 @@ mod tests {
             message: "domain cannot import infra".to_string(),
             remediation: Some("Use a port interface.".to_string()),
             adr: Some("https://example.com/adrs/001".to_string()),
+            suggested_fix: None,
         };
         let v2 = Violation {
             rule: "boundary/domain->infra".to_string(),
@@ -254,6 +260,7 @@ mod tests {
             message: "domain cannot import infra".to_string(),
             remediation: Some("Use a port interface.".to_string()),
             adr: None,
+            suggested_fix: None,
         };
         let v3 = Violation {
             rule: "layout/snake_case".to_string(),
@@ -271,6 +278,7 @@ mod tests {
             message: "File must use snake_case".to_string(),
             remediation: None,
             adr: Some("docs/adrs/naming.md".to_string()),
+            suggested_fix: None,
         };
 
         let expected_fp = v1.fingerprint();

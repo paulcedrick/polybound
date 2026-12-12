@@ -688,7 +688,9 @@ dependencies = [
  "polybound-mcp",
  "polybound-spec",
  "polybound-sync",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -87,11 +87,23 @@ fn should_use_color() -> bool {
 }
 
 fn build_help(v: &Violation) -> Option<String> {
-    match (&v.remediation, &v.adr) {
-        (Some(fix), Some(adr)) => Some(format!("{fix}\nADR: {adr}")),
-        (Some(fix), None) => Some(fix.clone()),
-        (None, Some(adr)) => Some(format!("ADR: {adr}")),
-        (None, None) => None,
+    let mut parts = Vec::new();
+    if let Some(fix) = &v.remediation {
+        parts.push(fix.clone());
+    }
+    if let Some(suggested) = &v.suggested_fix {
+        parts.push(format!(
+            "Autofix available: `{}` (run `polybound check --fix` to apply)",
+            suggested.replacement
+        ));
+    }
+    if let Some(adr) = &v.adr {
+        parts.push(format!("ADR: {adr}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 
@@ -108,6 +120,7 @@ fn build_label(v: &Violation) -> String {
         ViolationKind::AstRule => format!("matched {}", v.rule),
         ViolationKind::CircularDependency => "circular dependency".to_string(),
         ViolationKind::InvalidLayout => "invalid filename/layout".to_string(),
+        ViolationKind::InvalidSuppression => "invalid suppression comment".to_string(),
     }
 }
 
@@ -229,15 +242,21 @@ pub fn render_human_report(
 
     let mut out = String::new();
     if report.violations.is_empty() {
-        let suppressed = if report.suppressed_by_baseline > 0 {
-            format!(", {} baselined", report.suppressed_by_baseline)
-        } else {
-            String::new()
-        };
+        let mut extras = String::new();
+        if report.suppressed_by_baseline > 0 {
+            let _ = write!(extras, ", {} baselined", report.suppressed_by_baseline);
+        }
+        if report.suppressed_by_comment > 0 {
+            let _ = write!(
+                extras,
+                ", {} suppressed by comment",
+                report.suppressed_by_comment
+            );
+        }
         let _ = writeln!(
             out,
             "✓ polybound passed ({} files, {} edges checked{} in {}ms)",
-            report.files_scanned, report.edges_checked, suppressed, report.elapsed_ms
+            report.files_scanned, report.edges_checked, extras, report.elapsed_ms
         );
         if verbose {
             out.push_str(&format_cache_line(report));
@@ -306,6 +325,7 @@ mod tests {
             message: "element 'domain' is not allowed to import from 'infra'".to_string(),
             remediation: Some("Define a Port interface in domain.".to_string()),
             adr: Some("docs/adrs/001.md".to_string()),
+            suggested_fix: None,
         };
 
         let rendered = format_violation(&v, Some(src), false);
@@ -338,6 +358,7 @@ mod tests {
             message: "Exported API handler 'POST' is missing an auth check".to_string(),
             remediation: Some("Call requireAuth(req).".to_string()),
             adr: None,
+            suggested_fix: None,
         };
 
         let rendered = format_violation(&v, Some(src), false);
@@ -366,6 +387,7 @@ mod tests {
             message: "circular dependency detected".to_string(),
             remediation: Some("Break the cycle.".to_string()),
             adr: None,
+            suggested_fix: None,
         };
 
         let rendered = format_violation(&v, None, false);
@@ -380,6 +402,7 @@ mod tests {
             files_scanned: 12,
             edges_checked: 30,
             suppressed_by_baseline: 0,
+            suppressed_by_comment: 0,
             elapsed_ms: 4,
             cache: polybound_graph::CacheStats {
                 enabled: true,

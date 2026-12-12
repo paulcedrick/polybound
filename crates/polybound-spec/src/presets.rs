@@ -79,11 +79,15 @@ struct RawAstRuleSpec {
     #[serde(flatten)]
     matcher: AstMatcher,
     #[serde(default)]
+    fix: Option<String>,
+    #[serde(default)]
     message: Option<String>,
     #[serde(default)]
     remediation: Option<String>,
     #[serde(default)]
     adr: Option<String>,
+    #[serde(skip)]
+    origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -214,9 +218,21 @@ fn resolve_raw(
             );
         }
 
+        let origin_label = if entry.starts_with("preset:") {
+            visit_key.clone()
+        } else {
+            entry.clone()
+        };
+
         stack.push(visit_key);
-        let resolved_parent = resolve_raw(parent_raw, parent_dir.as_deref(), stack, sources)?;
+        let mut resolved_parent = resolve_raw(parent_raw, parent_dir.as_deref(), stack, sources)?;
         stack.pop();
+
+        for rule in &mut resolved_parent.ast_rules {
+            if rule.origin.is_none() {
+                rule.origin = Some(origin_label.clone());
+            }
+        }
 
         merge_into(&mut acc, resolved_parent);
     }
@@ -306,6 +322,9 @@ fn merge_into(base: &mut RawPolyboundSpec, overlay: RawPolyboundSpec) {
             {
                 existing.matcher = rule.matcher;
             }
+            if rule.fix.is_some() {
+                existing.fix = rule.fix;
+            }
             if rule.message.is_some() {
                 existing.message = rule.message;
             }
@@ -314,6 +333,9 @@ fn merge_into(base: &mut RawPolyboundSpec, overlay: RawPolyboundSpec) {
             }
             if rule.adr.is_some() {
                 existing.adr = rule.adr;
+            }
+            if existing.origin.is_none() && rule.origin.is_some() {
+                existing.origin = rule.origin;
             }
         } else {
             base.ast_rules.push(rule);
@@ -353,9 +375,11 @@ fn materialize(raw: RawPolyboundSpec) -> Result<PolyboundSpec> {
             not_paths: r.not_paths,
             severity,
             matcher: r.matcher,
+            fix: r.fix,
             message,
             remediation: r.remediation,
             adr: r.adr,
+            origin: r.origin,
         });
     }
 
