@@ -54,6 +54,11 @@ astRules:
     notPaths: ["**/tests/**"]
     message: "Never call println! inside polybound-mcp — stdout is reserved for MCP JSON-RPC frames"
     remediation: "Write diagnostics to stderr with eprintln! or return structured JSON-RPC errors."
+    tests:
+      valid:
+        - 'fn diag() { eprintln!("stderr is safe"); }'
+      invalid:
+        - 'fn bad() { println!("corrupts stdio json-rpc"); }'
 
 sync:
   agentsMd: "./AGENTS.md"

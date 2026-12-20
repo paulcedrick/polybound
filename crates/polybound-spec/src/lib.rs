@@ -468,6 +468,80 @@ impl AstMatcher {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleTestCase {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RuleTestCase {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Full {
+            code: String,
+            #[serde(default)]
+            language: Option<Language>,
+            #[serde(default)]
+            element: Option<String>,
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default)]
+            fix: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Shorthand(String),
+            Full(Full),
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Shorthand(code) => Ok(Self {
+                code,
+                language: None,
+                element: None,
+                path: None,
+                fix: None,
+            }),
+            Helper::Full(f) => Ok(Self {
+                code: f.code,
+                language: f.language,
+                element: f.element,
+                path: f.path,
+                fix: f.fix,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AstRuleTests {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub valid: Vec<RuleTestCase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid: Vec<RuleTestCase>,
+}
+
+impl AstRuleTests {
+    pub fn is_empty(&self) -> bool {
+        self.valid.is_empty() && self.invalid.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AstRuleSpec {
@@ -491,6 +565,8 @@ pub struct AstRuleSpec {
     pub remediation: Option<String>,
     #[serde(default)]
     pub adr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<AstRuleTests>,
     /// Optional provenance label when inherited via `extends:` (e.g. `preset:agent-guardrails`).
     #[serde(skip)]
     pub origin: Option<String>,

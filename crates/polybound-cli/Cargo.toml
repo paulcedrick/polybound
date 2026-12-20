@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 miette.workspace = true
 notify.workspace = true
+polybound-extract.workspace = true
 polybound-graph.workspace = true
 polybound-mcp.workspace = true
 polybound-spec.workspace = true
