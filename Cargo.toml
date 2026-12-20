@@ -6,6 +6,7 @@ members = [
     "crates/polybound-graph",
     "crates/polybound-sync",
     "crates/polybound-mcp",
+    "crates/polybound-lsp",
     "crates/polybound-cli",
 ]
 
@@ -25,6 +26,7 @@ polybound-extract = { path = "crates/polybound-extract", version = "0.1.0" }
 polybound-graph = { path = "crates/polybound-graph", version = "0.1.0" }
 polybound-sync = { path = "crates/polybound-sync", version = "0.1.0" }
 polybound-mcp = { path = "crates/polybound-mcp", version = "0.1.0" }
+polybound-lsp = { path = "crates/polybound-lsp", version = "0.1.0" }
 
 anyhow = "1.0"
 thiserror = "2.0"

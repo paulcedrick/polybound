@@ -12,7 +12,8 @@ Run `polybound check --changed --format agent` after edits (silent on pass).
 - **`graph`** (`crates/polybound-graph/src/**`) → may import: `spec`, `extract` · public entrypoints: `lib.rs`
 - **`sync`** (`crates/polybound-sync/src/**`) → may import: `spec` · public entrypoints: `lib.rs`
 - **`mcp`** (`crates/polybound-mcp/src/**`) → may import: `spec`, `extract`, `graph` · public entrypoints: `lib.rs`
-- **`cli`** (`crates/polybound-cli/src/**`) → may import: `spec`, `extract`, `graph`, `sync`, `mcp` · public entrypoints: `main.rs`, `lib.rs`
+- **`lsp`** (`crates/polybound-lsp/src/**`) → may import: `spec`, `extract`, `graph` · public entrypoints: `lib.rs`
+- **`cli`** (`crates/polybound-cli/src/**`) → may import: `spec`, `extract`, `graph`, `sync`, `mcp`, `lsp` · public entrypoints: `main.rs`, `lib.rs`
 
 ### Filesystem Naming Rules
 
@@ -20,7 +21,7 @@ Run `polybound check --changed --format agent` after edits (silent on pass).
 
 ### Structural AST Rules
 
-- **`ast/no-println-in-mcp`** (`mcp`): Never call println! inside polybound-mcp — stdout is reserved for MCP JSON-RPC frames — *Fix:* Write diagnostics to stderr with eprintln! or return structured JSON-RPC errors.
+- **`ast/no-println-in-mcp`** (`mcp`, `lsp`): Never call println! inside polybound-mcp or polybound-lsp — stdout is reserved for JSON-RPC frames — *Fix:* Write diagnostics to stderr with eprintln! or return structured JSON-RPC errors.
 
 <!-- polybound:end -->
 

@@ -17,6 +17,7 @@ miette.workspace = true
 notify.workspace = true
 polybound-extract.workspace = true
 polybound-graph.workspace = true
+polybound-lsp.workspace = true
 polybound-mcp.workspace = true
 polybound-spec.workspace = true
 polybound-sync.workspace = true
