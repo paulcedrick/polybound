@@ -20,6 +20,15 @@
           }
         ],
         "matcher": "*"
+      },
+      {
+        "hooks": [
+          {
+            "command": "./scripts/oa-memory-stop-check-claude.sh",
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
       }
     ]
   }

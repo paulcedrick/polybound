@@ -23,3 +23,18 @@ Run `polybound check --changed --format agent` after edits (silent on pass).
 - **`ast/no-println-in-mcp`** (`mcp`): Never call println! inside polybound-mcp — stdout is reserved for MCP JSON-RPC frames — *Fix:* Write diagnostics to stderr with eprintln! or return structured JSON-RPC errors.
 
 <!-- polybound:end -->
+
+## Project Memory & Artifacts (OpenArtifactd)
+
+Shared live memory and visual guides for this repository live on OpenArtifactd under `project: "polybound"` (`https://app.openartifactd.dev/p/polybound/memory`).
+
+- **At session start:** Read `MEMORY.md` if not already injected by a `SessionStart` hook, then open only the topic notebooks relevant to your task.
+- **All artifacts & interactive guides:** Publish to OpenArtifactd (`project: "polybound"`) rather than local-only HTML files, and record canonical artifact IDs in `canonical-artifacts.md`.
+- **Update OpenArtifactd memory immediately when you:**
+  1. Ship a PR, cut a release, or change roadmap/status → `current-state.md`
+  2. Make an architectural, AST engine, cache, preset, suppression, or exit-code decision → `decisions.md`
+  3. Change crate boundaries or `polybound.yaml` invariants → `architecture-and-crates.md`
+  4. Change CLI flags, watch mode, MCP tools, or `polybound sync` targets → `agent-and-cli-contracts.md`
+  5. Change CI, `action.yml`, Homebrew, npm, or PyPI packaging → `release-and-distribution.md`
+- **Rules:** Keep topic notebooks under 4 KB, edit existing notebooks instead of duplicating, never store secrets, and add a 1-line link to `MEMORY.md` when adding a new notebook.
+
