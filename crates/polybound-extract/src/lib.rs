@@ -1,18 +1,22 @@
 pub mod ast_rules;
 pub mod imports;
 pub mod resolver;
+pub mod rule_tests;
 pub mod suppressions;
 
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
-use polybound_spec::{Language, Violation};
+use polybound_spec::{Language, SuggestedFix, Violation};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language as TsLanguage, Parser, Tree};
 
 pub use ast_rules::CompiledAstEngine;
 pub use imports::ExtractedImport;
 pub use resolver::WorkspaceManifest;
+pub use rule_tests::{
+    run_rule_tests, CaseKind, RuleTestCaseResult, RuleTestOptions, RuleTestReport, RuleTestSummary,
+};
 pub use suppressions::{FileSuppressions, SuppressionDirective};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +26,60 @@ pub struct FileAnalysis {
     pub ast_violations: Vec<Violation>,
     pub suppressions: FileSuppressions,
     pub suppressed_ast_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedFixes {
+    pub output: String,
+    pub edits_applied: usize,
+    pub edits_skipped_overlapping: usize,
+}
+
+/// Applies non-overlapping `SuggestedFix` byte replacements to `source` in reverse offset order.
+///
+/// Overlapping spans are skipped safely (keeping the earliest outer span). Used by `polybound test`,
+/// CLI `--fix`, and LSP quick-fix workflows.
+pub fn apply_fixes_to_str(source: &str, fixes: &[SuggestedFix]) -> AppliedFixes {
+    let mut sorted: Vec<&SuggestedFix> = fixes.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.byte_start
+            .cmp(&b.byte_start)
+            .then_with(|| b.byte_end.cmp(&a.byte_end))
+    });
+
+    let mut accepted: Vec<&SuggestedFix> = Vec::new();
+    let mut last_end = 0usize;
+    let mut skipped = 0usize;
+
+    for fix in sorted {
+        if fix.byte_start > fix.byte_end
+            || fix.byte_end > source.len()
+            || !source.is_char_boundary(fix.byte_start)
+            || !source.is_char_boundary(fix.byte_end)
+        {
+            continue;
+        }
+        if !accepted.is_empty() && fix.byte_start < last_end {
+            skipped += 1;
+            continue;
+        }
+        if source[fix.byte_start..fix.byte_end] == fix.replacement {
+            continue;
+        }
+        last_end = fix.byte_end;
+        accepted.push(fix);
+    }
+
+    let mut output = source.to_string();
+    for fix in accepted.iter().rev() {
+        output.replace_range(fix.byte_start..fix.byte_end, &fix.replacement);
+    }
+
+    AppliedFixes {
+        output,
+        edits_applied: accepted.len(),
+        edits_skipped_overlapping: skipped,
+    }
 }
 
 pub fn ts_language_for(lang: Language, is_tsx: bool) -> TsLanguage {

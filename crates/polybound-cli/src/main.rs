@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use polybound_extract::{run_rule_tests, CaseKind, RuleTestOptions, RuleTestReport};
 use polybound_graph::{render_mermaid, run_check, CheckOptions};
 use polybound_mcp::serve_stdio;
 use polybound_spec::{
@@ -85,6 +86,20 @@ enum Commands {
         /// Preview AST autofixes without modifying files on disk (requires --fix)
         #[arg(long, requires = "fix")]
         dry_run: bool,
+    },
+    /// Unit-test custom inline AST rules (`tests:` in polybound.yaml and `// ruleid:` fixtures)
+    Test {
+        /// Optional path to an annotated fixture file or directory (defaults to `polybound-tests/` if present)
+        path: Option<PathBuf>,
+        /// Filter execution to a single AST rule ID (e.g. `no-console-log-in-core`)
+        #[arg(long)]
+        rule: Option<String>,
+        /// Emit machine-readable JSON test report
+        #[arg(long)]
+        json: bool,
+        /// Print every passing test case, not just rule summaries and failures
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Explain which element layer, allowMatrix targets, entrypoints, layout rules, and AST rules apply to a path
     Explain {
@@ -334,6 +349,32 @@ fn run() -> Result<ExitCode> {
                 }
             }
         }
+        Commands::Test {
+            path,
+            rule,
+            json: as_json,
+            verbose,
+        } => {
+            let spec = PolyboundSpec::load(&config_path)?;
+            let report = run_rule_tests(
+                &repo_root,
+                &spec,
+                &RuleTestOptions {
+                    fixture_path: path,
+                    rule_filter: rule,
+                },
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render_rule_test_human(&report, verbose));
+            }
+            Ok(if report.has_failures() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
         Commands::Explain {
             path,
             json: as_json,
@@ -573,6 +614,81 @@ fn render_explain_human(exp: &PathExplanation) -> String {
                 let _ = writeln!(out, "    fix: `{fix}`");
             }
         }
+    }
+
+    out
+}
+
+fn render_rule_test_human(report: &RuleTestReport, verbose: bool) -> String {
+    let mut out = String::new();
+    if report.total_cases == 0 {
+        let _ = writeln!(
+            out,
+            "No AST rule tests found (add `tests:` to `astRules` in polybound.yaml or create annotated fixtures under `polybound-tests/`)."
+        );
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "polybound test · {} rule(s), {} case(s) ({}ms)\n",
+        report.rules_tested, report.total_cases, report.elapsed_ms
+    );
+
+    for summary in &report.summaries {
+        let status = if summary.failed == 0 { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "  {status}  ast/{}  ({}/{} passed)",
+            summary.rule_id,
+            summary.passed,
+            summary.cases.len()
+        );
+        for case in &summary.cases {
+            if case.passed && !verbose {
+                continue;
+            }
+            let icon = if case.passed { "✓" } else { "✗" };
+            let kind_lbl = match case.kind {
+                CaseKind::Valid => "valid  ",
+                CaseKind::Invalid => "invalid",
+            };
+            let loc = match case.line {
+                Some(l) if case.source != "inline" => format!(" [{}:{l}]", case.source),
+                _ if case.source != "inline" => format!(" [{}]", case.source),
+                _ => String::new(),
+            };
+            let fix_note = if case.fix_checked && case.passed {
+                " · fix diff exact · idempotent"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "        {icon} {kind_lbl}{loc} {}{fix_note}",
+                case.snippet
+            );
+            if let Some(err) = &case.failure {
+                for line in err.lines() {
+                    let _ = writeln!(out, "          {line}");
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+    if report.has_failures() {
+        let _ = writeln!(
+            out,
+            "✗ {} test case(s) failed ({} passed).",
+            report.failed, report.passed
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "✓ All {} test case(s) passed across {} rule(s).",
+            report.passed, report.rules_tested
+        );
     }
 
     out

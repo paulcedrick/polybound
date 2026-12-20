@@ -5,9 +5,9 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::{
-    AstMatcher, AstRuleSpec, DefaultPolicy, ElementSpec, HookTarget, Language, NamingStyle,
-    NoOrphansConfig, PolyboundSpec, RemediationHint, RulesConfig, Severity, SyncConfig,
-    TransitiveRule,
+    AstMatcher, AstRuleSpec, AstRuleTests, DefaultPolicy, ElementSpec, HookTarget, Language,
+    NamingStyle, NoOrphansConfig, PolyboundSpec, RemediationHint, RulesConfig, Severity,
+    SyncConfig, TransitiveRule,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +91,8 @@ struct RawAstRuleSpec {
     remediation: Option<String>,
     #[serde(default)]
     adr: Option<String>,
+    #[serde(default)]
+    tests: Option<AstRuleTests>,
     #[serde(skip)]
     origin: Option<String>,
 }
@@ -354,6 +356,9 @@ fn merge_into(base: &mut RawPolyboundSpec, overlay: RawPolyboundSpec) {
             if rule.adr.is_some() {
                 existing.adr = rule.adr;
             }
+            if rule.tests.is_some() {
+                existing.tests = rule.tests;
+            }
             if existing.origin.is_none() && rule.origin.is_some() {
                 existing.origin = rule.origin;
             }
@@ -399,6 +404,7 @@ fn materialize(raw: RawPolyboundSpec) -> Result<PolyboundSpec> {
             message,
             remediation: r.remediation,
             adr: r.adr,
+            tests: r.tests,
             origin: r.origin,
         });
     }
