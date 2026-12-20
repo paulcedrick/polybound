@@ -6,7 +6,8 @@ use serde::Deserialize;
 
 use crate::{
     AstMatcher, AstRuleSpec, DefaultPolicy, ElementSpec, HookTarget, Language, NamingStyle,
-    PolyboundSpec, RemediationHint, RulesConfig, Severity, SyncConfig,
+    NoOrphansConfig, PolyboundSpec, RemediationHint, RulesConfig, Severity, SyncConfig,
+    TransitiveRule,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +59,10 @@ struct RawRulesConfig {
     no_cycles: Option<Severity>,
     #[serde(default)]
     encapsulate_internals: Option<Severity>,
+    #[serde(default)]
+    no_orphans: Option<NoOrphansConfig>,
+    #[serde(default)]
+    deny_transitive: Vec<TransitiveRule>,
     #[serde(default)]
     layout: BTreeMap<String, NamingStyle>,
 }
@@ -287,6 +292,21 @@ fn merge_into(base: &mut RawPolyboundSpec, overlay: RawPolyboundSpec) {
     if overlay.rules.encapsulate_internals.is_some() {
         base.rules.encapsulate_internals = overlay.rules.encapsulate_internals;
     }
+    if overlay.rules.no_orphans.is_some() {
+        base.rules.no_orphans = overlay.rules.no_orphans;
+    }
+    for rule in overlay.rules.deny_transitive {
+        if let Some(existing) = base
+            .rules
+            .deny_transitive
+            .iter_mut()
+            .find(|r| r.from == rule.from && r.to == rule.to)
+        {
+            *existing = rule;
+        } else {
+            base.rules.deny_transitive.push(rule);
+        }
+    }
     for (glob, style) in overlay.rules.layout {
         base.rules.layout.insert(glob, style);
     }
@@ -395,6 +415,8 @@ fn materialize(raw: RawPolyboundSpec) -> Result<PolyboundSpec> {
             .rules
             .encapsulate_internals
             .unwrap_or(defaults.encapsulate_internals),
+        no_orphans: raw.rules.no_orphans.unwrap_or(defaults.no_orphans),
+        deny_transitive: raw.rules.deny_transitive,
         layout: raw.rules.layout,
     };
 

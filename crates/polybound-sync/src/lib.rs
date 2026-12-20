@@ -85,6 +85,37 @@ pub fn render_agents_markdown_block(spec: &PolyboundSpec) -> String {
         out.push('\n');
     }
 
+    let active_transitive: Vec<_> = spec
+        .rules
+        .deny_transitive
+        .iter()
+        .filter(|r| r.severity.is_enabled())
+        .collect();
+    if spec.rules.no_orphans.is_enabled() || !active_transitive.is_empty() {
+        out.push_str("### Graph Reachability & Orphan Rules\n\n");
+        if spec.rules.no_orphans.is_enabled() {
+            out.push_str(&format!(
+                "- **`graph/no-orphans`** ({:?}): Every module must be reachable via workspace imports (unless listed as an entrypoint or ignored)\n",
+                spec.rules.no_orphans.severity
+            ));
+        }
+        for rule in active_transitive {
+            out.push_str(&format!(
+                "- **`graph/deny-transitive`** (`{}` ↛ `{}`): {}",
+                rule.from,
+                rule.to,
+                rule.message
+                    .as_deref()
+                    .unwrap_or("Transitive dependency path is forbidden")
+            ));
+            if let Some(fix) = &rule.remediation {
+                out.push_str(&format!(" — *Fix:* {fix}"));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
     if !spec.ast_rules.is_empty() {
         out.push_str("### Structural AST Rules\n\n");
         for rule in &spec.ast_rules {

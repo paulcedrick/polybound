@@ -119,6 +119,11 @@ fn build_label(v: &Violation) -> String {
         },
         ViolationKind::AstRule => format!("matched {}", v.rule),
         ViolationKind::CircularDependency => "circular dependency".to_string(),
+        ViolationKind::OrphanModule => "orphan module (0 incoming imports)".to_string(),
+        ViolationKind::ForbiddenTransitiveDependency => match (&v.from_element, &v.to_element) {
+            (Some(from), Some(to)) => format!("{from} transitively reaches {to}"),
+            _ => "forbidden transitive dependency".to_string(),
+        },
         ViolationKind::InvalidLayout => "invalid filename/layout".to_string(),
         ViolationKind::InvalidSuppression => "invalid suppression comment".to_string(),
     }

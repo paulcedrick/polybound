@@ -427,13 +427,152 @@ pub(crate) fn evaluate_parsed_files(
         }
     }
 
+    // 5. Orphan / unreferenced module detection (`graph/no-orphans`)
+    if spec.rules.no_orphans.is_enabled() {
+        for pf in parsed.values() {
+            let Some(&idx) = node_map.get(&pf.rel_path) else {
+                continue;
+            };
+            if graph
+                .neighbors_directed(idx, petgraph::Direction::Incoming)
+                .next()
+                .is_some()
+            {
+                continue;
+            }
+            if classifier.is_orphan_exempt(&pf.rel_path, pf.element.as_deref()) {
+                continue;
+            }
+            if pf
+                .analysis
+                .suppressions
+                .is_file_suppressed("graph/no-orphans")
+            {
+                suppressed_by_comment += 1;
+                continue;
+            }
+            violations.push(Violation {
+                rule: "graph/no-orphans".to_string(),
+                kind: ViolationKind::OrphanModule,
+                severity: spec.rules.no_orphans.severity,
+                file: pf.rel_path.clone(),
+                line: None,
+                column: None,
+                byte_start: None,
+                byte_end: None,
+                from_element: pf.element.clone(),
+                to_element: None,
+                import_specifier: None,
+                target_file: None,
+                message: format!(
+                    "orphan module '{}' has 0 incoming workspace imports",
+                    pf.rel_path
+                ),
+                remediation: Some(
+                    "Remove the unused module, import/re-export it from a public entrypoint, add it to `rules.noOrphans.ignorePatterns`, or suppress with `polybound-ignore graph/no-orphans -- <reason>`."
+                        .to_string(),
+                ),
+                adr: None,
+                suggested_fix: None,
+            });
+        }
+    }
+
+    // 6. Forbidden transitive dependency reachability (`graph/deny-transitive`)
+    if !spec.rules.deny_transitive.is_empty() {
+        for rule in &spec.rules.deny_transitive {
+            if !rule.severity.is_enabled() {
+                continue;
+            }
+            let direct_already_forbidden = !spec.is_edge_allowed(&rule.from, &rule.to);
+
+            for pf in parsed.values() {
+                if pf.element.as_deref() != Some(rule.from.as_str()) {
+                    continue;
+                }
+                let Some(&start_idx) = node_map.get(&pf.rel_path) else {
+                    continue;
+                };
+
+                let Some(witness_chain) = find_shortest_transitive_witness(
+                    &graph,
+                    start_idx,
+                    classifier,
+                    &rule.to,
+                    direct_already_forbidden,
+                ) else {
+                    continue;
+                };
+
+                if pf
+                    .analysis
+                    .suppressions
+                    .is_file_suppressed("graph/deny-transitive")
+                {
+                    suppressed_by_comment += 1;
+                    continue;
+                }
+
+                let chain_display = witness_chain.join(" -> ");
+                let reached_file = witness_chain.last().cloned().unwrap_or_default();
+                let hint = spec.remediation_for_edge(&rule.from, &rule.to);
+
+                let message = match &rule.message {
+                    Some(custom) => format!("{custom} ({chain_display})"),
+                    None => format!(
+                        "element '{}' transitively reaches '{}' ('{reached_file}') via {chain_display}",
+                        rule.from, rule.to
+                    ),
+                };
+
+                let remediation = rule
+                    .remediation
+                    .clone()
+                    .or_else(|| hint.map(|h| h.fix.clone()))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Break the intermediate dependency chain ({chain_display}) so '{}' does not transitively pull in '{}'.",
+                            rule.from, rule.to
+                        )
+                    });
+
+                let adr = rule
+                    .adr
+                    .clone()
+                    .or_else(|| hint.and_then(|h| h.adr.clone()));
+
+                violations.push(Violation {
+                    rule: "graph/deny-transitive".to_string(),
+                    kind: ViolationKind::ForbiddenTransitiveDependency,
+                    severity: rule.severity,
+                    file: pf.rel_path.clone(),
+                    line: None,
+                    column: None,
+                    byte_start: None,
+                    byte_end: None,
+                    from_element: Some(rule.from.clone()),
+                    to_element: Some(rule.to.clone()),
+                    import_specifier: None,
+                    target_file: Some(chain_display),
+                    message,
+                    remediation: Some(remediation),
+                    adr,
+                    suggested_fix: None,
+                });
+            }
+        }
+    }
+
     // Optional changed-file scope filter (for fast PostToolUse hooks)
     if let Some(only) = &opts.only_files {
         violations.retain(|v| {
             if only.contains(&v.file) {
                 return true;
             }
-            if matches!(v.kind, ViolationKind::CircularDependency) {
+            if matches!(
+                v.kind,
+                ViolationKind::CircularDependency | ViolationKind::ForbiddenTransitiveDependency
+            ) {
                 if let Some(chain) = &v.target_file {
                     return chain.split(" -> ").any(|f| only.contains(f));
                 }
@@ -477,6 +616,68 @@ pub(crate) fn evaluate_parsed_files(
         violations,
         element_edges: element_edges_set.into_iter().collect(),
     })
+}
+
+/// Runs deterministic breadth-first search from `start` on the file dependency graph to locate the
+/// shortest path reaching any file classified as `target_element`.
+///
+/// When `skip_direct_hop` is true (because `allowMatrix` already forbids the direct `from -> to`
+/// edge), 1-hop direct edges are ignored so `graph/deny-transitive` does not duplicate
+/// `boundaries/allow-matrix` violations while still catching every multi-hop indirect leak.
+fn find_shortest_transitive_witness(
+    graph: &DiGraph<String, ()>,
+    start: NodeIndex,
+    classifier: &ElementClassifier,
+    target_element: &str,
+    skip_direct_hop: bool,
+) -> Option<Vec<String>> {
+    use std::collections::VecDeque;
+
+    let mut visited: HashSet<NodeIndex> = HashSet::new();
+    let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+    let mut depth: HashMap<NodeIndex, usize> = HashMap::new();
+    let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+
+    visited.insert(start);
+    depth.insert(start, 0);
+    queue.push_back(start);
+
+    while let Some(curr) = queue.pop_front() {
+        let curr_depth = depth[&curr];
+        let mut neighbors: Vec<NodeIndex> = graph
+            .neighbors_directed(curr, petgraph::Direction::Outgoing)
+            .collect();
+        neighbors.sort_by(|a, b| graph[*a].cmp(&graph[*b]));
+
+        for next in neighbors {
+            let next_depth = curr_depth + 1;
+            let is_target = classifier.classify(&graph[next]) == Some(target_element);
+            if is_target {
+                if skip_direct_hop && next_depth == 1 {
+                    // Direct hop is already reported by `boundaries/allow-matrix`; do not
+                    // treat it as a transitive leak, and do not expand through it.
+                    continue;
+                }
+                let mut chain = vec![graph[next].clone()];
+                let mut cursor = curr;
+                chain.push(graph[cursor].clone());
+                while let Some(&prev) = parent.get(&cursor) {
+                    chain.push(graph[prev].clone());
+                    cursor = prev;
+                }
+                chain.reverse();
+                return Some(chain);
+            }
+
+            if visited.insert(next) {
+                parent.insert(next, curr);
+                depth.insert(next, next_depth);
+                queue.push_back(next);
+            }
+        }
+    }
+
+    None
 }
 
 /// Virtual pre-flight evaluation used by MCP `check_file_placement` before an agent creates a file.
@@ -659,6 +860,14 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
 
     #[test]
     fn enforces_polyglot_boundaries_cycles_encapsulation_layout_and_ast() {
@@ -1188,5 +1397,156 @@ astRules:
             rules.contains(&"boundaries/encapsulate-internals"),
             "got: {rules:?}"
         );
+    }
+
+    #[test]
+    fn detects_orphans_respects_entrypoints_ignores_and_suppressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write(
+            root,
+            "packages/domain/index.ts",
+            "export { Order } from './order';\n",
+        );
+        write(
+            root,
+            "packages/domain/order.ts",
+            "export interface Order { id: string }\n",
+        );
+        write(
+            root,
+            "packages/domain/dead_legacy.ts",
+            "export const unused = 42;\n",
+        );
+        write(
+            root,
+            "packages/domain/dynamic_plugin.ts",
+            "// polybound-ignore graph/no-orphans -- loaded dynamically at runtime\nexport const plugin = true;\n",
+        );
+        write(
+            root,
+            "packages/domain/order.test.ts",
+            "export const testCase = 1;\n",
+        );
+
+        let yaml = r#"
+version: 1
+languages: [typescript]
+elements:
+  - type: domain
+    patterns: ["packages/domain/**"]
+    entryPoints: ["index.ts"]
+allowMatrix:
+  domain: []
+rules:
+  default: deny
+  noOrphans:
+    severity: warning
+    includeEntryPoints: true
+    ignorePatterns: ["**/*.test.ts"]
+"#;
+
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let report = run_check(root, &spec, &CheckOptions::default()).unwrap();
+
+        assert_eq!(report.suppressed_by_comment, 1);
+        assert_eq!(report.violations.len(), 1, "got: {:?}", report.violations);
+        let v = &report.violations[0];
+        assert_eq!(v.rule, "graph/no-orphans");
+        assert_eq!(v.kind, ViolationKind::OrphanModule);
+        assert_eq!(v.severity, Severity::Warning);
+        assert_eq!(v.file, "packages/domain/dead_legacy.ts");
+    }
+
+    #[test]
+    fn detects_transitive_leaks_with_witness_path_and_changed_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write(
+            root,
+            "packages/domain/order.ts",
+            "import { fetchJson } from '../shared/http';\nexport const run = () => fetchJson();\n",
+        );
+        write(
+            root,
+            "packages/shared/http.ts",
+            "import { pgPool } from '../infra/pg';\nexport const fetchJson = () => pgPool;\n",
+        );
+        write(root, "packages/infra/pg.ts", "export const pgPool = {};\n");
+        write(
+            root,
+            "packages/domain/direct_bad.ts",
+            "import { pgPool } from '../infra/pg';\nexport const bad = pgPool;\n",
+        );
+        write(
+            root,
+            "packages/domain/suppressed.ts",
+            "// polybound-ignore graph/deny-transitive -- temporary migration bridge\nimport { fetchJson } from '../shared/http';\nexport const ok = fetchJson;\n",
+        );
+
+        let yaml = r#"
+version: 1
+languages: [typescript]
+elements:
+  - type: domain
+    patterns: ["packages/domain/**"]
+  - type: shared
+    patterns: ["packages/shared/**"]
+  - type: infra
+    patterns: ["packages/infra/**"]
+allowMatrix:
+  domain: [shared]
+  shared: [infra]
+  infra: []
+rules:
+  default: deny
+  denyTransitive:
+    - from: domain
+      to: infra
+      severity: error
+      message: "Domain must never transitively reach infra"
+      remediation: "Invert shared/http.ts via a domain Port interface."
+      adr: "docs/adrs/001-hexagonal.md"
+"#;
+
+        let spec = PolyboundSpec::from_yaml_str(yaml).unwrap();
+        let report = run_check(root, &spec, &CheckOptions::default()).unwrap();
+
+        assert_eq!(report.suppressed_by_comment, 1);
+
+        // Expect 1 direct boundary violation (direct_bad.ts) + 1 transitive violation (order.ts)
+        let transitive: Vec<&Violation> = report
+            .violations
+            .iter()
+            .filter(|v| v.kind == ViolationKind::ForbiddenTransitiveDependency)
+            .collect();
+        assert_eq!(transitive.len(), 1, "got: {:?}", report.violations);
+        let tv = transitive[0];
+        assert_eq!(tv.rule, "graph/deny-transitive");
+        assert_eq!(tv.file, "packages/domain/order.ts");
+        assert_eq!(tv.from_element.as_deref(), Some("domain"));
+        assert_eq!(tv.to_element.as_deref(), Some("infra"));
+        assert_eq!(
+            tv.target_file.as_deref(),
+            Some("packages/domain/order.ts -> packages/shared/http.ts -> packages/infra/pg.ts")
+        );
+        assert_eq!(tv.adr.as_deref(), Some("docs/adrs/001-hexagonal.md"));
+
+        // Editing the intermediate bridge file (`packages/shared/http.ts`) must surface the transitive violation under --changed
+        let mut only = HashSet::new();
+        only.insert("packages/shared/http.ts".to_string());
+        let scoped = run_check(
+            root,
+            &spec,
+            &CheckOptions {
+                only_files: Some(only),
+                ..CheckOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped.violations.len(), 1, "got: {:?}", scoped.violations);
+        assert_eq!(scoped.violations[0].rule, "graph/deny-transitive");
     }
 }
