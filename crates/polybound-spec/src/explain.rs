@@ -51,6 +51,9 @@ pub struct PathExplanation {
     pub entry_points: Vec<String>,
     pub is_entry_point: bool,
     pub encapsulate_internals: Severity,
+    pub no_orphans: Severity,
+    pub orphan_exempt: bool,
+    pub deny_transitive_targets: Vec<String>,
     pub layout_rules: Vec<ExplainedLayoutRule>,
     pub ast_rules: Vec<ExplainedAstRule>,
 }
@@ -105,6 +108,19 @@ pub fn explain_path(spec: &PolyboundSpec, raw_path: &str) -> Result<PathExplanat
         .and_then(|n| n.to_str())
         .unwrap_or("");
     let is_entry_point = !entry_points.is_empty() && entry_points.iter().any(|ep| ep == file_name);
+
+    let orphan_exempt = classifier.is_orphan_exempt(&path, element.as_deref());
+
+    let deny_transitive_targets: Vec<String> = match element.as_deref() {
+        Some(elem) => spec
+            .rules
+            .deny_transitive
+            .iter()
+            .filter(|r| r.severity.is_enabled() && r.from == elem)
+            .map(|r| r.to.clone())
+            .collect(),
+        None => Vec::new(),
+    };
 
     let layout_rules: Vec<ExplainedLayoutRule> = classifier
         .matching_layout_rules(&path)
@@ -172,6 +188,9 @@ pub fn explain_path(spec: &PolyboundSpec, raw_path: &str) -> Result<PathExplanat
         entry_points,
         is_entry_point,
         encapsulate_internals: spec.rules.encapsulate_internals,
+        no_orphans: spec.rules.no_orphans.severity,
+        orphan_exempt,
+        deny_transitive_targets,
         layout_rules,
         ast_rules,
     })

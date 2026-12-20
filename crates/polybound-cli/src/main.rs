@@ -507,6 +507,25 @@ fn render_explain_human(exp: &PathExplanation) -> String {
             "Encapsulation: {}",
             severity_label(exp.encapsulate_internals)
         );
+        if exp.no_orphans.is_enabled() {
+            let status = if exp.orphan_exempt {
+                "exempt (entrypoint / root / ignorePatterns)"
+            } else {
+                "enforced (must have >= 1 incoming import)"
+            };
+            let _ = writeln!(
+                out,
+                "Orphan check:  {}  ({status})",
+                severity_label(exp.no_orphans)
+            );
+        }
+        if !exp.deny_transitive_targets.is_empty() {
+            let _ = writeln!(
+                out,
+                "Deny trans.:   cannot transitively reach [{}]",
+                exp.deny_transitive_targets.join(", ")
+            );
+        }
     }
 
     let _ = writeln!(out);

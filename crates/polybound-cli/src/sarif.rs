@@ -53,6 +53,8 @@ fn kind_tag(kind: &ViolationKind) -> &'static str {
         ViolationKind::DisallowedDependency => "boundary",
         ViolationKind::DeepInternalImport => "encapsulation",
         ViolationKind::CircularDependency => "cycle",
+        ViolationKind::OrphanModule => "orphan",
+        ViolationKind::ForbiddenTransitiveDependency => "transitive",
         ViolationKind::InvalidLayout => "layout",
         ViolationKind::AstRule => "ast-rule",
         ViolationKind::InvalidSuppression => "suppression",
@@ -68,6 +70,12 @@ fn rule_short_description(v: &Violation) -> String {
             format!("Module encapsulation rule `{}`", v.rule)
         }
         ViolationKind::CircularDependency => "Circular module dependency detected".to_string(),
+        ViolationKind::OrphanModule => {
+            format!("Orphan module detection rule `{}`", v.rule)
+        }
+        ViolationKind::ForbiddenTransitiveDependency => {
+            format!("Transitive dependency reachability rule `{}`", v.rule)
+        }
         ViolationKind::InvalidLayout => {
             format!("Filesystem naming/layout rule `{}`", v.rule)
         }

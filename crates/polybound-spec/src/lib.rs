@@ -160,6 +160,86 @@ pub struct ElementSpec {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoOrphansConfig {
+    #[serde(default = "default_off")]
+    pub severity: Severity,
+    #[serde(default = "default_true")]
+    pub include_entry_points: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_patterns: Vec<String>,
+}
+
+impl Default for NoOrphansConfig {
+    fn default() -> Self {
+        Self {
+            severity: Severity::Off,
+            include_entry_points: true,
+            ignore_patterns: Vec::new(),
+        }
+    }
+}
+
+impl NoOrphansConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.severity.is_enabled()
+    }
+}
+
+impl<'de> Deserialize<'de> for NoOrphansConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Full {
+            #[serde(default)]
+            severity: Severity,
+            #[serde(default = "default_true")]
+            include_entry_points: bool,
+            #[serde(default)]
+            ignore_patterns: Vec<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Shorthand(Severity),
+            Full(Full),
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Shorthand(severity) => Ok(Self {
+                severity,
+                include_entry_points: true,
+                ignore_patterns: Vec::new(),
+            }),
+            Helper::Full(f) => Ok(Self {
+                severity: f.severity,
+                include_entry_points: f.include_entry_points,
+                ignore_patterns: f.ignore_patterns,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitiveRule {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adr: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RulesConfig {
@@ -172,6 +252,10 @@ pub struct RulesConfig {
     #[serde(default = "default_off")]
     pub encapsulate_internals: Severity,
     #[serde(default)]
+    pub no_orphans: NoOrphansConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_transitive: Vec<TransitiveRule>,
+    #[serde(default)]
     pub layout: BTreeMap<String, NamingStyle>,
 }
 
@@ -182,6 +266,8 @@ impl Default for RulesConfig {
             allow_type_only: true,
             no_cycles: Severity::Error,
             encapsulate_internals: Severity::Off,
+            no_orphans: NoOrphansConfig::default(),
+            deny_transitive: Vec::new(),
             layout: BTreeMap::new(),
         }
     }
@@ -512,6 +598,33 @@ impl PolyboundSpec {
             }
         }
 
+        for pat in &self.rules.no_orphans.ignore_patterns {
+            globset::Glob::new(pat).with_context(|| {
+                format!("invalid glob in rules.noOrphans.ignorePatterns: '{pat}'")
+            })?;
+        }
+
+        for rule in &self.rules.deny_transitive {
+            if !known_elements.contains(rule.from.as_str()) {
+                bail!(
+                    "rules.denyTransitive references unknown source element '{}'",
+                    rule.from
+                );
+            }
+            if !known_elements.contains(rule.to.as_str()) {
+                bail!(
+                    "rules.denyTransitive references unknown target element '{}'",
+                    rule.to
+                );
+            }
+            if rule.from == rule.to {
+                bail!(
+                    "rules.denyTransitive cannot forbid an element from reaching itself ('{}')",
+                    rule.from
+                );
+            }
+        }
+
         for rule in &self.ast_rules {
             if !rule.severity.is_enabled() {
                 continue;
@@ -617,6 +730,8 @@ pub enum ViolationKind {
     DisallowedDependency,
     DeepInternalImport,
     CircularDependency,
+    OrphanModule,
+    ForbiddenTransitiveDependency,
     InvalidLayout,
     AstRule,
     InvalidSuppression,
@@ -800,5 +915,51 @@ astRules:
             replacement: "logger.log()".to_string(),
         });
         assert_eq!(fp_without, v.fingerprint());
+    }
+
+    #[test]
+    fn parses_no_orphans_shorthand_and_full_object_and_validates_deny_transitive() {
+        let shorthand = r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+  - type: infra
+    patterns: ["src/infra/**"]
+rules:
+  noOrphans: warning
+  denyTransitive:
+    - from: domain
+      to: infra
+      severity: error
+"#;
+        let spec = PolyboundSpec::from_yaml_str(shorthand).unwrap();
+        assert_eq!(spec.rules.no_orphans.severity, Severity::Warning);
+        assert!(spec.rules.no_orphans.include_entry_points);
+        assert_eq!(spec.rules.deny_transitive.len(), 1);
+
+        let invalid_self = r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+rules:
+  denyTransitive:
+    - from: domain
+      to: domain
+"#;
+        assert!(PolyboundSpec::from_yaml_str(invalid_self).is_err());
+
+        let invalid_unknown = r#"
+version: 1
+elements:
+  - type: domain
+    patterns: ["src/domain/**"]
+rules:
+  denyTransitive:
+    - from: domain
+      to: ghost
+"#;
+        assert!(PolyboundSpec::from_yaml_str(invalid_unknown).is_err());
     }
 }

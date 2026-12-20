@@ -36,6 +36,8 @@ pub struct LayoutRuleMatch {
 pub struct ElementClassifier {
     elements: Vec<CompiledElement>,
     ignore: GlobSet,
+    orphan_ignore: GlobSet,
+    orphan_include_entry_points: bool,
     layout_rules: Vec<CompiledLayoutRule>,
 }
 
@@ -67,6 +69,14 @@ impl ElementClassifier {
         }
         let ignore = ignore_builder.build()?;
 
+        let mut orphan_ignore_builder = GlobSetBuilder::new();
+        for pat in &spec.rules.no_orphans.ignore_patterns {
+            let glob =
+                Glob::new(pat).with_context(|| format!("invalid noOrphans ignore glob '{pat}'"))?;
+            orphan_ignore_builder.add(glob);
+        }
+        let orphan_ignore = orphan_ignore_builder.build()?;
+
         let mut layout_rules = Vec::with_capacity(spec.rules.layout.len());
         for (pat, style) in &spec.rules.layout {
             let matcher = Glob::new(pat)
@@ -85,12 +95,37 @@ impl ElementClassifier {
         Ok(Self {
             elements,
             ignore,
+            orphan_ignore,
+            orphan_include_entry_points: spec.rules.no_orphans.include_entry_points,
             layout_rules,
         })
     }
 
     pub fn is_ignored(&self, rel_path: &str) -> bool {
         self.ignore.is_match(rel_path)
+    }
+
+    /// Returns `true` if `rel_path` is exempt from `graph/no-orphans` (conventional language
+    /// entrypoint, configured element entrypoint when `includeEntryPoints: true`, or matched by
+    /// `rules.noOrphans.ignorePatterns`).
+    pub fn is_orphan_exempt(&self, rel_path: &str, element: Option<&str>) -> bool {
+        let file_name = Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(file_name, "main.rs" | "lib.rs" | "main.go" | "__main__.py") {
+            return true;
+        }
+        if self.orphan_include_entry_points {
+            if let Some(elem) = element {
+                if let Some(eps) = self.entry_points_for(elem) {
+                    if eps.iter().any(|ep| ep == file_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.orphan_ignore.is_match(rel_path)
     }
 
     /// Ordered first-match-wins classification against relative POSIX paths.

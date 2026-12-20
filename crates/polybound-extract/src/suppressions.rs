@@ -39,6 +39,17 @@ impl FileSuppressions {
         }
         false
     }
+
+    /// Returns `true` if `rule` is validly suppressed anywhere in this file
+    /// (used for file-level graph rules like `graph/no-orphans` and `graph/deny-transitive`).
+    pub fn is_file_suppressed(&self, rule: &str) -> bool {
+        if rule.starts_with("suppression/") {
+            return false;
+        }
+        self.directives
+            .iter()
+            .any(|dir| dir.rules.iter().any(|r| rule_matches(r, rule)))
+    }
 }
 
 fn rule_matches(directive_rule: &str, violation_rule: &str) -> bool {
