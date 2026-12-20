@@ -1,0 +1,18 @@
+{
+  "openartifactd-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "../scripts/oa-memory-start.sh",
+        "timeout": 8
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "../scripts/oa-memory-stop-check.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}
