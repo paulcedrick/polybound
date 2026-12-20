@@ -686,6 +686,7 @@ dependencies = [
  "notify",
  "polybound-extract",
  "polybound-graph",
+ "polybound-lsp",
  "polybound-mcp",
  "polybound-spec",
  "polybound-sync",
@@ -726,6 +727,19 @@ dependencies = [
  "polybound-extract",
  "polybound-spec",
  "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "polybound-lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "polybound-extract",
+ "polybound-graph",
+ "polybound-spec",
  "serde",
  "serde_json",
  "tempfile",

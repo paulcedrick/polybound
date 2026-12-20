@@ -117,6 +117,8 @@ enum Commands {
     },
     /// Start the stdio MCP server for AI coding agents
     Mcp,
+    /// Start the stdio Language Server Protocol (LSP) server for editors (VS Code, Neovim, Cursor, Zed)
+    Lsp,
     /// Print a Mermaid flowchart of declared & discovered layer dependencies
     Map,
     /// List or inspect built-in rule packs / presets usable via `extends:`
@@ -411,6 +413,10 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Mcp => {
             serve_stdio(repo_root, config_path)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Lsp => {
+            polybound_lsp::serve_stdio(repo_root, config_path)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Map => {

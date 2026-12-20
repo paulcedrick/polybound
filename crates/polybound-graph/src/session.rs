@@ -123,8 +123,103 @@ impl CheckSession {
         &self.spec
     }
 
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
     pub fn cache_path(&self) -> Option<&Path> {
         self.cache_path.as_deref()
+    }
+
+    /// Re-analyzes a single in-memory buffer (e.g. an unsaved editor document from `polybound lsp`)
+    /// without mutating the persistent on-disk cache, then re-evaluates the full workspace graph.
+    pub fn update_in_memory_buffer(
+        &mut self,
+        rel_path: &str,
+        source: &str,
+        opts: &CheckOptions,
+    ) -> Result<CheckReport> {
+        let started = Instant::now();
+        let rel_str = normalize_rel_path(Path::new(rel_path));
+        let mut misses = 0usize;
+        let mut hash_hits = 0usize;
+
+        if !rel_str.is_empty() && !self.classifier.is_ignored(&rel_str) {
+            if let Some(lang) = Language::from_path(Path::new(&rel_str)) {
+                if self.spec.languages.contains(&lang) {
+                    let content_hash = hash_content(source);
+                    let unchanged = self
+                        .parsed_files
+                        .get(&rel_str)
+                        .map(|existing| existing.content_hash == content_hash)
+                        .unwrap_or(false);
+
+                    if unchanged {
+                        hash_hits += 1;
+                    } else {
+                        let is_new_file = !self.parsed_files.contains_key(&rel_str);
+                        let element = self.classifier.classify(&rel_str).map(ToString::to_string);
+                        let analysis = analyze_file(
+                            &rel_str,
+                            lang,
+                            element.as_deref(),
+                            source,
+                            &self.ast_engine,
+                        )?;
+                        self.parsed_files.insert(
+                            rel_str,
+                            ParsedFile {
+                                rel_path: normalize_rel_path(Path::new(rel_path)),
+                                lang,
+                                element,
+                                content_hash,
+                                analysis,
+                            },
+                        );
+                        misses += 1;
+                        if is_new_file {
+                            let indexed_set: HashSet<String> =
+                                self.parsed_files.keys().cloned().collect();
+                            self.manifest =
+                                WorkspaceManifest::discover(&self.repo_root, indexed_set);
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_files = self.parsed_files.len();
+        let untouched = total_files.saturating_sub(misses + hash_hits);
+        let cache_stats = CacheStats {
+            enabled: !opts.no_cache,
+            hits: untouched + hash_hits,
+            stat_hits: untouched,
+            hash_hits,
+            misses,
+        };
+
+        evaluate_parsed_files(
+            &self.repo_root,
+            &self.spec,
+            &self.classifier,
+            &self.manifest,
+            &self.parsed_files,
+            opts,
+            cache_stats,
+            started,
+        )
+    }
+
+    /// Restores a file's state from disk (or removes it if it does not exist on disk) after an
+    /// editor closes an unsaved buffer.
+    pub fn clear_in_memory_buffer(
+        &mut self,
+        rel_path: &str,
+        opts: &CheckOptions,
+    ) -> Result<CheckReport> {
+        let abs = self.repo_root.join(rel_path);
+        let res = self.recheck_paths(&[abs], opts)?;
+        Ok(res.report)
     }
 
     /// Incrementally re-analyzes only the changed paths and re-evaluates the full dependency
